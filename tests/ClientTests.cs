@@ -162,6 +162,29 @@ namespace com.attackforge.tests
             await client.WaitForOutput("\"vulnerability_title\": \"" + title + "\"");
         }
 
+        [Fact]
+        public async Task DeliversTheUserAndUnknownFieldsOfAnEvent()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await connection.Send(new
+            {
+                jsonrpc = "2.0",
+                method = "vulnerability-created",
+                @params = new
+                {
+                    timestamp = EventTimestamp,
+                    user = new { user_id = "example-user" },
+                    data = new { vulnerability_id = "example" },
+                    added_later = "example-field"
+                }
+            });
+
+            await client.WaitForOutput("\"user\": {\n    \"user_id\": \"example-user\"\n  }");
+            await client.WaitForOutput("\"added_later\": \"example-field\"");
+        }
+
         // The client reads 1024 bytes at a time, which splits characters of 3 bytes
         [Fact]
         public async Task KeepsCharactersThatAreSplitAcrossReads()
