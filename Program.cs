@@ -537,6 +537,17 @@ namespace com.attackforge
                 {
                     if (connection.PendingRequests.TryRemove(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
                     {
+                        // Not left to SendSubscription(), which can be too late if the server closes the connection at once
+                        if (errorExists && !IsTemporary(error))
+                        {
+                            Console.WriteLine("Subscription request {0} failed", id.GetString());
+                            Console.WriteLine(error);
+                            Console.WriteLine("The request is wrong - exiting");
+                            connection.RequestIsWrong = true;
+                            connection.Drop();
+                            return;
+                        }
+
                         request.SetResult(new JsonRpcResponse
                         {
                             Id = id.GetString(),
@@ -733,14 +744,6 @@ namespace com.attackforge
 
                     Console.WriteLine("Subscription request {0} failed", requestId);
                     Console.WriteLine(response.Error);
-
-                    if (!IsTemporary(response.Error.Value))
-                    {
-                        Console.WriteLine("The request is wrong - exiting");
-                        connection.RequestIsWrong = true;
-                        connection.Drop();
-                        return;
-                    }
 
                     // The connection stays open, and heartbeats keep arriving, so nothing else shows that there is no subscription
                     TimeSpan delay = RetryDelay(attempt);
