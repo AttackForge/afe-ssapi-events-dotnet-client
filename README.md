@@ -149,3 +149,5 @@ each type later than its position, and skips those it remembers handling.
   each further failure, up to 1 minute. Check `HOSTNAME`, `PORT` and your network access to the tenant.
   * **"Waiting for Notification() to finish before reconnecting":** the connection dropped, or was closed for the
   hourly reconnect, while your code was still handling an event. The client reconnects when your code finishes.
+  * **"Too many events are waiting":** events arrive faster than your code handles them. The client keeps up to
+  1000 waiting events in memory. It handles those first, then reconnects and receives the rest.

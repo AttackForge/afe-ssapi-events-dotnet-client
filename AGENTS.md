@@ -67,6 +67,10 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   to `Notification(method, parameters)`, one at a time and in the order they arrive. It starts once every
   request is answered, and a refusal counts as an answer. The client reconnects only when this thread has
   handled the events it received, because they decide where the replay starts.
+- **Waiting events:** while 1000 events wait for `Notification()`, the client reads nothing more, heartbeats
+  included, so that a long replay does not use up the memory. If that lasts until the heartbeat timeout, the
+  connection drops, and the replay after the reconnect has the events that were not read. The limit does not
+  apply before every request is answered: no event is handled until then, and an answer can come after events.
 - **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
   after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
   doubles with each further failure of the same event, up to 1 minute. An event that does not fit
@@ -117,7 +121,7 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `Notification()`. The README tells
   customers to look for them.
 - `Notification()` does not run on the thread that reads the socket, so that heartbeats are answered
-  while it works. Events received in the meantime wait in memory, without a limit. It is synchronous: the
+  while it works. Up to 1000 of the events received in the meantime wait in memory. It is synchronous: the
   client cannot see an exception from `async void` code, and would count the event as handled.
 - `replays` and `failures` have no lock: only the event thread uses them while it runs, and the main thread
   waits for it to end before it subscribes again.
