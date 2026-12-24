@@ -40,6 +40,7 @@ namespace com.attackforge
 
             heartbeatTimer.Elapsed += (source, e) =>
             {
+                Console.WriteLine("No heartbeat received - dropping the connection");
                 TerminateWebSocket(webSocket);
             };
 
@@ -206,14 +207,17 @@ namespace com.attackforge
 
                                 byte[] buffer = new UTF8Encoding().GetBytes(JsonSerializer.Serialize(heartbeatResponse));
 
+                                // The client may have reconnected, and replaced webSocket, by the time the reply fails
+                                ClientWebSocket heartbeatSocket = webSocket;
+
                                 try
                                 {
-                                    await webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
+                                    await heartbeatSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
                                 }
                                 catch
                                 {
                                     Console.WriteLine("Failed to respond to Heartbeat");
-                                    TerminateWebSocket(webSocket);
+                                    TerminateWebSocket(heartbeatSocket);
                                 }
 			                }
                         }
@@ -385,12 +389,8 @@ namespace com.attackforge
 
         private static void TerminateWebSocket(ClientWebSocket socket)
         {
-            try
-            {
-                socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", new CancellationTokenSource().Token).Wait();
-                socket.Abort();
-            }
-            catch { }
+            // Not CloseAsync(), which waits for an answer that a silent server never sends
+            socket.Abort();
         }
     }
 }

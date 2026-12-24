@@ -82,7 +82,7 @@ namespace com.attackforge.tests
         });
 
         // Fails, with the output of the client, if it exits or the time runs out first
-        public async Task<T> WaitFor<T>(string what, Func<CancellationToken, Task<T>> action)
+        public async Task<T> WaitFor<T>(string what, Func<CancellationToken, Task<T>> action, TimeSpan? limit = null)
         {
             using CancellationTokenSource stop = new CancellationTokenSource();
             Task<T> task = action(stop.Token);
@@ -90,7 +90,7 @@ namespace com.attackforge.tests
 
             try
             {
-                Task first = await Task.WhenAny(task, exited, Task.Delay(Limit, stop.Token));
+                Task first = await Task.WhenAny(task, exited, Task.Delay(limit ?? Limit, stop.Token));
 
                 if (first == task)
                 {

@@ -234,6 +234,19 @@ namespace com.attackforge.tests
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
         }
 
+        // Takes over 31 seconds, the time that the client waits for a heartbeat
+        [Fact]
+        public async Task ReconnectsWhenTheServerGoesSilent()
+        {
+            StartClient();
+            await AcceptSubscription();
+
+            // The server neither closes the connection nor answers when the client closes it
+            await client.WaitFor("a second connection", server.NextConnection, TimeSpan.FromSeconds(45));
+
+            Assert.Contains("No heartbeat received", client.Output);
+        }
+
         private void StartClient() => client = new ClientProcess(directory, environment);
 
         private Task<MockConnection> NextConnection() => client.WaitFor("a connection", server.NextConnection);
