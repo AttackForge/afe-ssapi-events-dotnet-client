@@ -253,6 +253,31 @@ namespace com.attackforge.tests
         }
 
         [Fact]
+        public async Task ReplaysFromTheLastEventAfterItsTimestampIsDeleted()
+        {
+            environment.Remove("FROM");
+            string stored = Path.Combine(directory, ".replay_timestamp");
+
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+
+            // The answer shows that the event before it has been handled
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            await Receive(connection);
+            File.Delete(stored);
+
+            await SendUnprintableEvent(connection);
+            await client.WaitForOutput("JSON parse error - ignoring message");
+            client.Dispose();
+
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+        }
+
+        [Fact]
         public async Task UsesFromAfterAStartThatReceivedNoEvent()
         {
             environment.Remove("FROM");

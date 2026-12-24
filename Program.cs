@@ -204,7 +204,7 @@ namespace com.attackforge
                             // So that a client that stops while handling its first event does not skip it when restarted
                             if (Environment.GetEnvironmentVariable("FROM") == null && !File.Exists(".replay_timestamp"))
                             {
-                                StoreReplayTimestamp(startTimestamp);
+                                StoreReplayTimestamp(handledTimestamp ?? startTimestamp);
                             }
 
                             Notification(method.GetString(), payload);
