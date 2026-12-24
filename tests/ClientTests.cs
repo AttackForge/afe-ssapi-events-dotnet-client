@@ -285,6 +285,42 @@ namespace com.attackforge.tests
             Assert.DoesNotContain("timed out", client.Output);
         }
 
+        // No event is handled until every request is answered, so the events would pile up
+        [Theory]
+        [InlineData("maxSubscribeWait", 3)]
+        [InlineData("maxWaitingEvents", 2)]
+        public async Task ReconnectsWhenARequestIsNotAnsweredWhileEventsKeepArriving(string field, int value)
+        {
+            Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            SetField("subscribeTimeout", 1);
+            SetField(field, value);
+            StartClient();
+            MockConnection connection = await NextConnection();
+            await ConfirmSubscription(connection);
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+
+            await client.WaitFor("the timeout", async cancel =>
+            {
+                while (!client.Output.Contains("Subscription request " + id + " timed out"))
+                {
+                    try
+                    {
+                        await SendEvent(connection, new { vulnerability_id = "example", text = new string('x', 2000) });
+                    }
+                    catch (IOException)
+                    {
+                        // The client has dropped the connection
+                    }
+
+                    await Task.Delay(200, cancel);
+                }
+
+                return true;
+            });
+
+            await AcceptSubscriptions();
+        }
+
         [Fact]
         public async Task ReconnectsWhenTheSubscriptionIsNotAnsweredWaitingLongerEachTime()
         {
