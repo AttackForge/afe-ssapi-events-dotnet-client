@@ -6,7 +6,10 @@
 
 ## Overview
 
-This document will help you to get started with using the Self-Service Events API and a .NET 10 client.
+This is a reference .NET 10 client for the Self-Service Events API. It connects to your AttackForge
+Enterprise tenant over a secure WebSocket, subscribes to the events you choose, and passes each one to a
+method where you add your own integration code. It reconnects when the connection drops, and receives
+the events it missed.
 
 You can use the Self-Service Events API to:
 
@@ -34,13 +37,12 @@ In order to access the Self-Service Events API, you must meet the following cond
 
   * You must have a valid Self-Service API key;
   * You must be provided with access to Events by the Administrators;
-  * You must have .NET 10 SDK installed
-  * You must have Network access to your AttackForge Enterprise tenant
+  * You must have the .NET 10 SDK installed;
+  * You must have network access to your AttackForge Enterprise tenant.
 
 Your key is static and does not expire. You can request a new key at any time within the application.
 
-All requests to the Events API must be made over HTTPS. Calls made over plain HTTP will fail. 
-You must authenticate all requests.
+The client always connects over TLS (`wss://`), and sends your API key when it connects.
 
 ## Accessing the Events API
 
@@ -70,32 +72,55 @@ You can download or clone the .NET 10 client from AttackForge public Git reposit
 * [Zip](https://github.com/AttackForge/afe-ssapi-events-dotnet-client/archive/refs/heads/main.zip)
 
 ### Step 2: Run client
-Run following command, substituting variables below with your configuration details:
+Using a terminal, navigate to the directory where you downloaded the client in Step 1.
+
+	$ cd ~/Documents/afe-ssapi-events-dotnet-client
+
+Run the following command, substituting the variables below with your configuration details:
 
 	$ HOSTNAME="YOUR-AFE-HOSTNAME" EVENTS="YOUR-EVENTS" X_SSAPI_KEY="YOUR-API-KEY" dotnet run
 
 An example is included below for reference:
 
-	$ HOSTNAME="demo.attackforge.com" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="q9ef672kqZIQymCZRuiKMeWbeaXEzBzqRCfGcpWEpoBNU2Bk4UmtktsZVDDgRzlC0BOHH9x0y4EzbBGeSKO9PRskEmHATXHs2sVe7tS98U0DuDFjH0RdPFWUpgZDWgIESy9yNDesm6Xi8C9HsikddyBKsATXat2604dPrr4Ca86J8Y5IkEnqUwYzw3MoSbzHeXZ0DKHqKz6Icv9dtrsnAFzpXg1P423uRllq4LqFjP4J8hAtrWZ9296h3uh9B5Vp" dotnet run
+	$ HOSTNAME="demo.attackforge.com" EVENTS="vulnerability-created,vulnerability-updated" X_SSAPI_KEY="YOUR-API-KEY" dotnet run
 
 If your client is successfully subscribed to the events, you should see similar output in your terminal:
 
-	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
+	Connecting...success
+	Subscribed to the following events: ["vulnerability-created","vulnerability-updated"]
 
-After a restart there can be several of these lines, because event types with different replay positions
+After a restart there can be several "Subscribed" lines, because event types with different replay positions
 are subscribed to separately. The client also reconnects every hour, so that events resume after your
 access to them was removed and then restored.
 
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
 
+## Configuration
+
+The client is configured with environment variables:
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `HOSTNAME` | Yes | Hostname of your tenant, without `https://`. Some environments, such as containers, already set this to the machine name, so make sure to override it. |
+| `EVENTS` | Yes | Comma-separated list of the event types to subscribe to |
+| `X_SSAPI_KEY` | Yes | Your Self-Service API key |
+| `PORT` | No | Port to connect to. Defaults to 443. |
+| `FROM` | No | ISO 8601 timestamp to receive past events from, e.g. `2026-01-31T00:00:00.000Z`. Used only for event types with no stored replay position. See [Missed events](#missed-events). |
+
+Keep your API key out of source control.
+
+## Adding your integration code
+
 You can now work on your integration code to start actioning these events.
 Open Program.cs with a text editor - the file is located in your client directory.
 Your code will replace the following section within this file:
 
-    # ENTER YOUR INTEGRATION CODE HERE
-    # method contains the event type e.g. vulnerability-created
-    # params contains the event body e.g. JSON object with timestamp & vulnerability details
+	/* ENTER YOUR INTEGRATION CODE HERE */
+	/* method contains the event type e.g. vulnerability-created */
+	/* parameters contains the event body e.g. JSON object with timestamp & vulnerability details */
+
+`parameters` has the properties `Timestamp`, `User` and `Data`. Any other field of an event is in `OtherFields`.
 
 ### How events are handled
 
@@ -117,6 +142,16 @@ Your code will replace the following section within this file:
   * The client does not limit how long `Notification()` can take. While it runs, no other event is handled,
   and the client does not reconnect if the connection drops. Set a time limit on any request your code makes.
 
+### Running the tests
+
+The tests run the client against a local mock server, so they do not need a tenant or an API key. They run
+on Linux only. To run them:
+
+	$ dotnet run --project tests
+
+The tests send made-up events to your `Notification()` code. Do not run them where that code would act on a
+live system.
+
 ## Missed events
 
 The client keeps a replay position for each event type in a file named `.replay_timestamp`, in the directory
@@ -127,8 +162,11 @@ each type later than its position, and skips those it remembers handling.
   * On the first start there is no stored position, so the client receives events from ten minutes before it
   starts. To receive earlier ones, set the environment variable `FROM` to an ISO 8601 timestamp, such as
   `2026-01-31T00:00:00.000Z`. A time without a time zone is UTC.
-  * Once a position is stored for an event type, `FROM` is ignored for it. To use `FROM` again for every type,
-  stop the client and delete the file.
+  * Once a position is stored for an event type, `FROM` is ignored for it. An event type that you add to
+  `EVENTS` later has none, so it starts from `FROM` or ten minutes before the client starts. To use `FROM`
+  again for every type, stop the client and delete the file.
+  * AttackForge keeps events for three weeks. Older ones are not received, whatever the value of `FROM` or the
+  stored position.
   * Keep the file when you move or redeploy the client. In a container, store it on a volume. If it is lost,
   events sent while the client was stopped are missed unless you set `FROM`.
   * Run each copy of the client from its own directory, so that they do not share the file.
@@ -139,20 +177,29 @@ each type later than its position, and skips those it remembers handling.
 
 ## Troubleshooting
 
+  * **The client exits with "Environment variable ...":** set or correct the variable it names.
   * **"Subscription request ... failed" and "Trying again":** the server refused the subscription because of a
   temporary error, or because you have no access to any event (code `-32001`). The client keeps trying, up to
   1 minute apart, and receives events once your access is given or restored.
+  * **"Subscription request ... timed out":** the server did not answer within 30 seconds, and no answer was
+  on its way behind other events. The client reconnects and tries again.
   * **The client exits with "The request is wrong":** trying again does not change the result. Check the error
   printed before it, and the values of `EVENTS` and `FROM`.
   * **The client exits with "Trying again does not help":** the server refused the connection with status 403, or
   closed it because your API key or the AttackForge licence is no longer valid. Fix the cause, then start the
   client again. It does not restart itself after it exits.
-  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is wrong or
-  the server could not read it. The client tries again every 5 minutes.
+  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is missing
+  or wrong, or the account of its owner has expired or is inactive. The client tries again every 5 minutes, so
+  it recovers once the key is accepted. Older versions of AttackForge also answer 401 when they could not read
+  the key, which passes by itself.
   * **The client keeps printing connection errors:** it tries again after 1 second, and waits twice as long after
   each further failure, up to 1 minute. Check `HOSTNAME`, `PORT` and your network access to the tenant.
   * **"Waiting for Notification() to finish before reconnecting":** the connection dropped, or was closed for the
   hourly reconnect, while your code was still handling an event. The client reconnects when your code finishes.
-  * **"Too many events are waiting":** events arrive faster than your code handles them. The client keeps up to
-  1000 waiting events in memory. It handles those first, then reconnects and receives the rest.
-  See "Missed events" for the exception.
+  * **"Too many events are waiting":** at least 1000 events are waiting in memory, and your code has not
+  finished one for 31 seconds. The client handles those that wait, then reconnects and receives the rest.
+  See [Missed events](#missed-events) for the exception.
+
+## License
+
+[MIT](LICENSE)
