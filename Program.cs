@@ -670,15 +670,25 @@ namespace com.attackforge
 
         // Returns once few enough events wait to be handled, or the connection has to end. Does not wait before every subscribe
         // request is answered: no event is handled until then, and an answer can come after the events.
-        // While it waits, the client does not read heartbeats either. If that lasts until the heartbeat timeout, the connection
-        // drops. The replay has the events not read, because the server gives every event a timestamp.
+        // While it waits, the client does not read heartbeats either. If no event is handled until the heartbeat timeout, the
+        // connection drops. The replay has the events not read, because the server gives every event a timestamp.
         private static void WaitForEvents(Connection connection, CancellationToken interval)
         {
+            int waiting = int.MaxValue;
+
             while (connection.Subscribed.Task.IsCompleted && connection.Events.Count >= maxWaitingEvents
                 && connection.Socket.State == WebSocketState.Open && !interval.IsCancellationRequested)
             {
                 connection.IsPaused = true;
                 connection.PausedAt = Environment.TickCount64;
+
+                // Far more than the limit can wait by the last answer. Slow integration code still gets through them.
+                if (connection.Events.Count < waiting)
+                {
+                    waiting = connection.Events.Count;
+                    RestartHeartbeatTimeout(connection);
+                }
+
                 Thread.Sleep(10);
             }
 

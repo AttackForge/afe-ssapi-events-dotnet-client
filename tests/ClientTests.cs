@@ -618,6 +618,30 @@ namespace com.attackforge.tests
             }
         }
 
+        // More events than the limit can arrive before the last answer
+        [Fact]
+        public async Task StaysConnectedWhileItHandlesFarMoreEventsThanTheLimit()
+        {
+            Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            HoldEvents();
+            SetField("maxWaitingEvents", 1);
+            SetField("heartbeatTimeout", 2);
+            StartClient();
+            MockConnection connection = await NextConnection();
+            await ConfirmSubscription(connection);
+
+            for (int i = 0; i < 6; i++)
+            {
+                await SendEvent(connection, new { vulnerability_id = StartupHook.PacedEvent + "-" + i });
+            }
+
+            await ConfirmSubscription(connection);
+            await WaitUntilHandled(connection);
+
+            Assert.All(Enumerable.Range(0, 6), i => Assert.Equal(1, TimesHandled(StartupHook.PacedEvent + "-" + i)));
+            Assert.DoesNotContain("Too many events are waiting", client.Output);
+        }
+
         // No event is handled until then, so the client would never read the answer
         [Fact]
         public async Task DoesNotLimitTheWaitingEventsBeforeTheSubscriptionIsAnswered()

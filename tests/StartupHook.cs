@@ -14,9 +14,11 @@ internal class StartupHook
     public const string FieldPrefix = "TEST_FIELD_";
 
     // The path of a file. Until it exists, printing an event that contains SlowEvent waits, and FailingEvent fails.
+    // One that contains PacedEvent always takes a second.
     public const string ReleaseVariable = "TEST_RELEASE_EVENTS";
     public const string SlowEvent = "slow-event";
     public const string FailingEvent = "failing-event";
+    public const string PacedEvent = "paced-event";
 
     private static PosixSignalRegistration fileSizeSignal;
 
@@ -73,6 +75,11 @@ internal class StartupHook
                     // Console holds this lock while it writes. Lets the other threads of the client print in the meantime.
                     Monitor.Wait(Console.Out, 10);
                 }
+            }
+
+            if (value != null && value.Contains(PacedEvent))
+            {
+                Monitor.Wait(Console.Out, 1000);
             }
 
             if (value != null && value.Contains(FailingEvent) && !File.Exists(release))
