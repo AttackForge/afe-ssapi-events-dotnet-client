@@ -48,6 +48,9 @@ namespace com.attackforge.tests
         private const string From = "2026-01-01T00:00:00.000Z";
         private const string EventTimestamp = "2026-01-02T03:04:05.678Z";
 
+        // Ten minutes before the event, because an earlier one can be published after it
+        private const string ReplayTimestamp = "2026-01-02T02:54:05.678Z";
+
         private readonly string directory = Path.Combine(Path.GetTempPath(), "ssapi-events-" + Guid.NewGuid());
         private readonly MockServer server;
         private readonly Dictionary<string, string> environment;
@@ -239,7 +242,7 @@ namespace com.attackforge.tests
             connection.Drop();
             (_, JsonElement subscription) = await AcceptSubscription();
 
-            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+            Assert.Equal(ReplayTimestamp, ReplayedFrom(subscription));
         }
 
         [Fact]
@@ -272,7 +275,45 @@ namespace com.attackforge.tests
             connection.Drop();
             (_, JsonElement subscription) = await AcceptSubscription();
 
-            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+            Assert.Equal(ReplayTimestamp, ReplayedFrom(subscription));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReplaysAnEventPublishedLateAndSkipsThoseAlreadyHandled(bool restarts)
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "handled-1" });
+            await SendEvent(connection, new { vulnerability_id = "handled-2" });
+            await WaitUntilHandled(connection);
+
+            if (restarts)
+            {
+                client.Dispose();
+                StartClient();
+            }
+            else
+            {
+                connection.Drop();
+            }
+
+            (connection, JsonElement subscription) = await AcceptSubscription();
+            string before = client.Output;
+
+            const string late = "2026-01-02T03:04:04.000Z";
+            Assert.True(string.CompareOrdinal(ReplayedFrom(subscription), late) < 0);
+
+            await SendEvent(connection, new { vulnerability_id = "late" }, late);
+            await SendEvent(connection, new { vulnerability_id = "handled-1" });
+            await SendEvent(connection, new { vulnerability_id = "handled-2" });
+            await SendEvent(connection, new { vulnerability_id = "same-time" });
+            await client.WaitForOutput("\"vulnerability_id\": \"same-time\"");
+
+            string after = client.Output.Substring(before.Length);
+            Assert.Contains("\"vulnerability_id\": \"late\"", after);
+            Assert.DoesNotContain("handled-", after);
         }
 
         // Events sent while the client is stopped would otherwise be lost
@@ -283,7 +324,7 @@ namespace com.attackforge.tests
 
             StartClient();
             (MockConnection connection, JsonElement first) = await AcceptSubscription();
-            await SendUnprintableEvent(connection);
+            await SendUnprintableEvent(connection, DateTimeOffset.UtcNow.AddMinutes(1).ToString("O", CultureInfo.InvariantCulture));
             await client.WaitForOutput("JSON parse error - ignoring message");
             client.Dispose();
 
@@ -310,9 +351,7 @@ namespace com.attackforge.tests
             (MockConnection connection, _) = await AcceptSubscription();
             await SendEvent(connection, new { vulnerability_id = "example" });
 
-            // The answer shows that the event before it has been handled
-            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
-            await Receive(connection);
+            await WaitUntilHandled(connection);
             File.Delete(stored);
 
             await SendUnprintableEvent(connection);
@@ -322,7 +361,8 @@ namespace com.attackforge.tests
             StartClient();
             (_, JsonElement subscription) = await AcceptSubscription();
 
-            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+            // Without FROM, the client started after the event, so the replay starts just before it
+            Assert.Equal(fromIsSet ? ReplayTimestamp : "2026-01-02T03:04:05.677Z", ReplayedFrom(subscription));
         }
 
         // The Thai calendar is 543 years ahead
@@ -475,22 +515,29 @@ namespace com.attackforge.tests
             return (connection, subscription);
         }
 
-        private static Task SendEvent(MockConnection connection, object data)
+        private static Task SendEvent(MockConnection connection, object data, string timestamp = EventTimestamp)
         {
             return connection.Send(new
             {
                 jsonrpc = "2.0",
                 method = "vulnerability-created",
-                @params = new { timestamp = EventTimestamp, data }
+                @params = new { timestamp, data }
             });
         }
 
+        // The answer shows that the events before it have been handled
+        private async Task WaitUntilHandled(MockConnection connection)
+        {
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            await Receive(connection);
+        }
+
         // Makes Notification() throw, as it prints the event: half of a surrogate pair cannot be printed
-        private static Task SendUnprintableEvent(MockConnection connection)
+        private static Task SendUnprintableEvent(MockConnection connection, string timestamp = EventTimestamp)
         {
             return connection.SendText(
                 "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
-                "{\"timestamp\":\"" + EventTimestamp + "\",\"data\":{\"vulnerability_title\":\"\\ud800\"}}}");
+                "{\"timestamp\":\"" + timestamp + "\",\"data\":{\"vulnerability_title\":\"\\ud800\"}}}");
         }
 
         private static string ReplayedFrom(JsonElement subscription)
