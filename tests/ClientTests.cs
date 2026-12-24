@@ -354,6 +354,25 @@ namespace com.attackforge.tests
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
         }
 
+        // Replaying it would give the same result, and hold back the later events for good
+        [Theory]
+        [InlineData("1767323045678")]
+        [InlineData("\"\\ud800\"")]
+        public async Task SkipsAnEventThatCannotBeRead(string timestamp)
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await connection.SendText(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
+                "{\"timestamp\":" + timestamp + ",\"data\":{\"vulnerability_id\":\"unreadable\"}}}");
+            await SendEvent(connection, new { vulnerability_id = "example" });
+
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+            Assert.Contains("Failed to read event - skipping it", client.Output);
+            Assert.Equal(0, TimesHandled("unreadable"));
+        }
+
         // The client drops the connection when it reads no heartbeat for 31 seconds
         [Fact]
         public async Task AnswersHeartbeatsWhileAnEventIsHandled()

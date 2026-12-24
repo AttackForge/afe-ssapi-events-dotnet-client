@@ -68,7 +68,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   handled the events it received, because they decide where the replay starts.
 - **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
   after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
-  doubles with each further failure of the same event, up to 1 minute.
+  doubles with each further failure of the same event, up to 1 minute. An event that does not fit
+  `SsApiEventParams` is logged and skipped instead, because it would fail in the same way each time.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
 - **Reconnect:** a dropped connection is replaced after 1 second. The wait doubles, up to 1 minute, with each
