@@ -504,6 +504,17 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        // Events until then would otherwise be missed
+        [Fact]
+        public async Task LimitsFromToThePresentTime()
+        {
+            environment["FROM"] = Timestamp(DateTimeOffset.UtcNow.AddHours(1));
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.InRange(DateTimeOffset.Parse(ReplayedFrom(subscription)), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
+        }
+
         [Fact]
         public async Task ExitsWhenFromCannotBeRead()
         {
