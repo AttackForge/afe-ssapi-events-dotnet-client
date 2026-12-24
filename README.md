@@ -132,6 +132,9 @@ each type later than its position, and skips those it remembers handling.
   * Keep the file when you move or redeploy the client. In a container, store it on a volume. If it is lost,
   events sent while the client was stopped are missed unless you set `FROM`.
   * Run each copy of the client from its own directory, so that they do not share the file.
+  * An event that AttackForge sends over ten minutes late is missed if it was sent while the client was not
+  connected, or was still unread when the connection ended because too many events were waiting. Its timestamp can
+  then be earlier than the position. Keep `Notification()` fast to make the second case unlikely.
 
 ## Troubleshooting
 
@@ -151,3 +154,4 @@ each type later than its position, and skips those it remembers handling.
   hourly reconnect, while your code was still handling an event. The client reconnects when your code finishes.
   * **"Too many events are waiting":** events arrive faster than your code handles them. The client keeps up to
   1000 waiting events in memory. It handles those first, then reconnects and receives the rest.
+  See "Missed events" for the exception.
