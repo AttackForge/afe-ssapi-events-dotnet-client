@@ -16,7 +16,7 @@ namespace com.attackforge
     class Program
     {
         static ClientWebSocket webSocket = null;
-        static Dictionary<string, TaskCompletionSource<JsonRpcResponse>> pendingRequests;
+        static ConcurrentDictionary<string, TaskCompletionSource<JsonRpcResponse>> pendingRequests;
         static System.Timers.Timer heartbeatTimer;
 
         // The connection that heartbeatTimer watches. A timeout can still run after webSocket has been replaced.
@@ -30,11 +30,18 @@ namespace com.attackforge
         // Handled one at a time, in the order they arrive, on a thread of their own
         static readonly BlockingCollection<(string Method, JsonElement Parameters)> receivedEvents = new BlockingCollection<(string Method, JsonElement Parameters)>();
 
-        // Read from .replay_timestamp only once, as the file may not be writable
-        static Replay replay = null;
+        // ClientWebSocket allows only one send at a time
+        static readonly SemaphoreSlim sendLock = new SemaphoreSlim(1);
 
-        // Whether .replay_timestamp holds what replay does
-        static bool replayStored = false;
+        // The server stops sending an event type when access to it is lost, and starts again only after another subscribe
+        static TimeSpan resubscribeInterval = TimeSpan.FromHours(1);
+
+        // The replay of each event type. With one for all, other types would move it on while the server is not sending a type.
+        // Read from .replay_timestamp only once, as the file may not be writable.
+        static readonly ConcurrentDictionary<string, Replay> replays = new ConcurrentDictionary<string, Replay>();
+
+        // Whether .replay_timestamp holds what replays does
+        static bool replaysStored = false;
 
         // How long before the latest event a replay starts, because one with an earlier timestamp can be published after it
         static readonly TimeSpan replayOverlap = TimeSpan.FromMinutes(10);
@@ -60,7 +67,7 @@ namespace com.attackforge
 
         static void Main(string[] args)
         {
-            pendingRequests = new Dictionary<string, TaskCompletionSource<JsonRpcResponse>>();
+            pendingRequests = new ConcurrentDictionary<string, TaskCompletionSource<JsonRpcResponse>>();
 
             heartbeatTimer = new System.Timers.Timer(30000 + 1000);
 
@@ -93,6 +100,12 @@ namespace com.attackforge
             if (Environment.GetEnvironmentVariable("EVENTS") == null)
             {
                 Console.WriteLine("Environment variable EVENTS is undefined");
+                Environment.Exit(1);
+            }
+
+            if (EventTypes().Length == 0)
+            {
+                Console.WriteLine("Environment variable EVENTS has no event types");
                 Environment.Exit(1);
             }
 
@@ -150,6 +163,11 @@ namespace com.attackforge
             heartbeatTimer.Start();
         }
 
+        private static string[] EventTypes()
+        {
+            return Environment.GetEnvironmentVariable("EVENTS").Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct().ToArray();
+        }
+
         private static string FormatTimestamp(DateTimeOffset time)
         {
             return time.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
@@ -186,6 +204,8 @@ namespace com.attackforge
             // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
             string hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(method + "\n" + parameters.GetRawText())));
 
+            Replay replay = replays.GetOrAdd(method, _ => new Replay { From = startTimestamp });
+
             // Without a valid timestamp, an equal event can be a new one
             if (time != null && replay.HandledEvents.ContainsKey(hash))
             {
@@ -196,14 +216,14 @@ namespace com.attackforge
             if (time <= ParseTimestamp(replay.From))
             {
                 replay.From = FormatTimestamp(time.Value.AddMilliseconds(-1));
-                replayStored = false;
+                replaysStored = false;
             }
 
             // With nothing stored, a client that stops while handling this event would not start again from here.
             // Not stored before the first event, because FROM is ignored from then on.
-            if (!replayStored || !File.Exists(".replay_timestamp"))
+            if (!replaysStored || !File.Exists(".replay_timestamp"))
             {
-                StoreReplay();
+                StoreReplays();
             }
 
             Notification(method, payload);
@@ -211,12 +231,12 @@ namespace com.attackforge
             // Only once the event is handled, so that it is replayed if the client stops before then
             if (time != null)
             {
-                RememberEvent(hash, time.Value);
-                StoreReplay();
+                RememberEvent(replay, hash, time.Value);
+                StoreReplays();
             }
         }
 
-        private static void RememberEvent(string hash, DateTimeOffset time)
+        private static void RememberEvent(Replay replay, string hash, DateTimeOffset time)
         {
             DateTimeOffset? from = ParseTimestamp(replay.From);
 
@@ -234,46 +254,70 @@ namespace com.attackforge
             }
         }
 
-        // The first line has the time that the replay starts from. The others have the time and hash of a handled event.
-        // An earlier version of the client stored only the time.
-        private static void LoadReplay()
+        // Each line has a time and an event type, with a hash between them when it is of a handled event.
+        // An earlier version of the client stored only one time, for all event types.
+        private static void LoadReplays()
         {
-            replay = new Replay();
-
             try
             {
                 string[] lines = File.ReadAllText(".replay_timestamp").Trim().Split('\n');
 
-                if (ParseTimestamp(lines[0]) != null)
+                foreach (string[] fields in lines.Select(line => line.Trim().Split('\t')))
                 {
-                    replay.From = lines[0].Trim();
-                    replayStored = true;
-
-                    foreach (string[] fields in lines.Skip(1).Select(line => line.Trim().Split('\t')))
+                    if (ParseTimestamp(fields[0]) is not DateTimeOffset time)
                     {
-                        if (fields.Length == 2 && ParseTimestamp(fields[0]) is DateTimeOffset time)
-                        {
-                            replay.HandledEvents[fields[1]] = time;
-                        }
+                        continue;
                     }
 
-                    Console.WriteLine("Loaded replay timestamp from storage: {0}", replay.From);
-                    return;
+                    if (fields.Length == 1)
+                    {
+                        foreach (string type in EventTypes())
+                        {
+                            replays[type] = new Replay { From = fields[0] };
+                        }
+                    }
+                    else if (fields.Length == 2)
+                    {
+                        replays[fields[1]] = new Replay { From = fields[0] };
+                    }
+                    else if (replays.TryGetValue(fields[2], out Replay replay))
+                    {
+                        replay.HandledEvents[fields[1]] = time;
+                    }
                 }
 
-                Console.WriteLine("Invalid timestamp stored in \".replay_timestamp\"");
+                foreach ((string type, Replay replay) in replays)
+                {
+                    Console.WriteLine("Loaded replay timestamp from storage: {0} {1}", replay.From, type);
+                }
+
+                if (replays.IsEmpty)
+                {
+                    Console.WriteLine("Invalid timestamp stored in \".replay_timestamp\"");
+                }
             }
             catch
             {
                 // Nothing is stored before the first event
             }
 
-            replay.From = startTimestamp;
+            string[] missing = EventTypes().Where(type => !replays.ContainsKey(type)).ToArray();
+            replaysStored = missing.Length == 0;
 
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FROM")))
+            if (missing.Length > 0)
             {
-                replay.From = Environment.GetEnvironmentVariable("FROM");
-                Console.WriteLine("Loaded replay timestamp from environment: {0}", replay.From);
+                string from = startTimestamp;
+
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FROM")))
+                {
+                    from = Environment.GetEnvironmentVariable("FROM");
+                    Console.WriteLine("Loaded replay timestamp from environment: {0}", from);
+                }
+
+                foreach (string type in missing)
+                {
+                    replays[type] = new Replay { From = from };
+                }
             }
         }
 
@@ -322,14 +366,12 @@ namespace com.attackforge
                                     Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz", CultureInfo.InvariantCulture)
                                 };
 
-                                byte[] buffer = new UTF8Encoding().GetBytes(JsonSerializer.Serialize(heartbeatResponse));
-
                                 // The client may have reconnected, and replaced webSocket, by the time the reply fails
                                 ClientWebSocket heartbeatSocket = webSocket;
 
                                 try
                                 {
-                                    await heartbeatSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
+                                    await Send(heartbeatSocket, heartbeatResponse);
                                 }
                                 catch
                                 {
@@ -413,6 +455,9 @@ namespace com.attackforge
             // Started again once there is a new connection, which it could otherwise drop while connecting
             heartbeatTimer.Stop();
 
+            // Ends a send that is still waiting, which would otherwise hold up those on the next connection
+            TerminateWebSocket(webSocket);
+
             connectionDropped.Cancel();
 
             // A server that drops every connection before it answers would otherwise be retried without pause
@@ -422,18 +467,19 @@ namespace com.attackforge
             }
         }
 
-        private static void StoreReplay()
+        private static void StoreReplays()
         {
-            IEnumerable<string> lines = replay.HandledEvents
-                .Select(handled => FormatTimestamp(handled.Value) + "\t" + handled.Key)
-                .Prepend(replay.From);
+            // The timestamps go first, because a write that is cut short loses the end
+            IEnumerable<string> timestamps = replays.Select(replay => replay.Value.From + "\t" + replay.Key);
+            IEnumerable<string> handledEvents = replays.SelectMany(replay => replay.Value.HandledEvents
+                .Select(handled => FormatTimestamp(handled.Value) + "\t" + handled.Key + "\t" + replay.Key));
 
-            byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", lines));
-            replayStored = false;
+            byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", timestamps.Concat(handledEvents)));
+            replaysStored = false;
 
             try
             {
-                // Not emptied first, so that a failed write leaves the stored timestamp as it was
+                // Not emptied first, so that a failed write leaves the stored timestamps as they were
                 using (FileStream fs = new FileStream(".replay_timestamp", FileMode.OpenOrCreate, FileAccess.Write))
                 {
                     // Spaces cover the rest of longer content, and are ignored when it is loaded
@@ -444,7 +490,7 @@ namespace com.attackforge
                     fs.Write(buffer, 0, buffer.Length);
                 }
 
-                replayStored = true;
+                replaysStored = true;
             }
             catch (Exception e)
             {
@@ -453,18 +499,54 @@ namespace com.attackforge
             }
         }
 
+        private static async Task Send(ClientWebSocket socket, object message)
+        {
+            byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(message);
+
+            await sendLock.WaitAsync();
+
+            try
+            {
+                await socket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+
         private static async void Subscribe(CancellationToken connectionDropped)
         {
-            // The client may have reconnected, and replaced webSocket, by the time the request fails
+            // The client may have reconnected, and replaced webSocket, by the time a request fails
             ClientWebSocket subscribedSocket = webSocket;
             subscribed = false;
 
-            if (replay == null)
+            if (replays.IsEmpty)
             {
-                LoadReplay();
+                LoadReplays();
             }
 
-            string[] events = Environment.GetEnvironmentVariable("EVENTS").Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            bool exitOnFailure = true;
+
+            while (!connectionDropped.IsCancellationRequested)
+            {
+                // One request for each different timestamp, with every event type that has it
+                await Task.WhenAll(EventTypes()
+                    .GroupBy(type => replays[type].From)
+                    .Select(types => SendSubscription(subscribedSocket, types.ToArray(), types.Key, exitOnFailure, connectionDropped))
+                    .ToList());
+
+                // A failure to subscribe again leaves the subscriptions as they were
+                exitOnFailure = false;
+
+                // Does not throw when the connection drops
+                await Task.WhenAny(Task.Delay(resubscribeInterval, connectionDropped));
+            }
+        }
+
+        private static async Task SendSubscription(ClientWebSocket subscribedSocket, string[] events, string from, bool exitOnFailure, CancellationToken connectionDropped)
+        {
+            string outcome = exitOnFailure ? "exiting" : "trying again later";
 
             Guid requestId = Guid.NewGuid();
 
@@ -472,22 +554,17 @@ namespace com.attackforge
             {
                 JsonRPC = "2.0",
                 Method = "subscribe",
-                Params = new SubscriptionParams { Events = events, From = replay.From },
+                Params = new SubscriptionParams { Events = events, From = from },
                 ID = requestId.ToString()
             };
-
-            string jsonString = JsonSerializer.Serialize(request);
-
-            byte[] buffer = new UTF8Encoding().GetBytes(jsonString);
 
             try
             {
                 TaskCompletionSource<JsonRpcResponse> subscriptionCompletionSource = new TaskCompletionSource<JsonRpcResponse>();
-                pendingRequests.Add(requestId.ToString(), subscriptionCompletionSource);
+                pendingRequests[requestId.ToString()] = subscriptionCompletionSource;
 
 
-                await subscribedSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
-                // The server answers before it sends any event, so a slow Notification() cannot use up this time
+                await Send(subscribedSocket, request);
                 Task completed = await Task.WhenAny(subscriptionCompletionSource.Task, Task.Delay(5000, connectionDropped));
 
                 if (completed == subscriptionCompletionSource.Task)
@@ -497,32 +574,40 @@ namespace com.attackforge
                     if (response.Result != null) {
                         subscribed = true;
                         Console.WriteLine("Subscribed to the following events: {0}", response.Result.ToString());
-                        pendingRequests.Remove(requestId.ToString());
+                        pendingRequests.TryRemove(requestId.ToString(), out _);
 		            }
                     else if (response.Error != null) { 
-                        Console.WriteLine("Subscription request {0} failed - exiting", response.Id);
+                        Console.WriteLine("Subscription request {0} failed - {1}", response.Id, outcome);
                         Console.WriteLine(response.Error.ToString());
-                        pendingRequests.Remove(requestId.ToString());
-                        Environment.Exit(1);
+                        pendingRequests.TryRemove(requestId.ToString(), out _);
+
+                        if (exitOnFailure)
+                        {
+                            Environment.Exit(1);
+                        }
 		            }
                 }
                 else if (connectionDropped.IsCancellationRequested)
                 {
-                    pendingRequests.Remove(requestId.ToString());
+                    pendingRequests.TryRemove(requestId.ToString(), out _);
                     Console.WriteLine("Connection dropped before subscription request {0} was answered", requestId.ToString());
                 }
                 else
                 {
-                    pendingRequests.Remove(requestId.ToString());
-                    Console.WriteLine("Subscription request {0} timed out - exiting", requestId.ToString());
-                    Environment.Exit(1);
+                    pendingRequests.TryRemove(requestId.ToString(), out _);
+                    Console.WriteLine("Subscription request {0} timed out - {1}", requestId.ToString(), outcome);
+
+                    if (exitOnFailure)
+                    {
+                        Environment.Exit(1);
+                    }
                 }
             }
             catch
             {
-                pendingRequests.Remove(requestId.ToString());
+                pendingRequests.TryRemove(requestId.ToString(), out _);
 
-                Thread.Sleep(1000);
+                await Task.Delay(1000);
                 TerminateWebSocket(subscribedSocket);
             }
         }
