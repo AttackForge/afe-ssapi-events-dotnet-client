@@ -22,14 +22,6 @@ namespace com.attackforge
         // The server answers without waiting for a replay to end, so a long one does not use up this time
         static TimeSpan subscribeTimeout = TimeSpan.FromSeconds(30);
 
-        // The answer waits behind the events that the server sent before it, so the client waits for as long again when at least
-        // this many bytes arrived in that time. A large event on a slow link does, but the usual live events stay below it, so that
-        // a request that is never answered is noticed.
-        const int busyBytes = 64 * 1024;
-
-        // The longest it waits in all, because events that keep arriving can also hide that a request is never answered
-        static TimeSpan maxSubscribeWait = TimeSpan.FromMinutes(10);
-
         // How long the client goes without any data before it connects again. The server sends a heartbeat every 30 seconds.
         static TimeSpan heartbeatTimeout = TimeSpan.FromSeconds(31);
 
@@ -564,7 +556,11 @@ namespace com.attackforge
                 }
                 else if ((resultExists || errorExists) && idExists)
                 {
-                    if (connection.PendingRequests.TryRemove(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
+                    if (connection.Pings.TryRemove(id.GetString(), out TaskCompletionSource ping))
+                    {
+                        ping.SetResult();
+                    }
+                    else if (connection.PendingRequests.TryRemove(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
                     {
                         // Not left to SendSubscription(), which can be too late if the server closes the connection at once
                         if (errorExists && !IsTemporary(error))
@@ -653,7 +649,6 @@ namespace com.attackforge
                     return;
                 }
 
-                connection.ReceivedBytes += result.Count;
                 message.Write(buffer, 0, result.Count);
 
                 if (result.EndOfMessage)
@@ -683,7 +678,6 @@ namespace com.attackforge
                 && connection.Socket.State == WebSocketState.Open && !interval.IsCancellationRequested)
             {
                 connection.IsPaused = true;
-                connection.PausedAt = Environment.TickCount64;
 
                 // Far more than the limit can wait by the last answer. Slow integration code still gets through them.
                 if (connection.Events.Count < waiting)
@@ -843,32 +837,39 @@ namespace com.attackforge
             }
         }
 
-        // Throws a TimeoutException when no answer arrives in time, although the client reads and few events arrive
+        // Throws a TimeoutException when the server does not answer in time.
+        // The answer waits behind the events that the server sent before it, which can take longer than the timeout to arrive
+        // or to handle. The reply to a ping sent now waits behind the answer, if there is one. It has no time limit: when nothing
+        // arrives, the heartbeat timeout ends the connection.
         private static async Task<JsonRpcResponse> WaitForAnswer(Connection connection, Task<JsonRpcResponse> answer)
         {
-            long deadline = Environment.TickCount64 + (long)maxSubscribeWait.TotalMilliseconds;
-
-            while (true)
+            try
             {
-                long started = Environment.TickCount64;
-                long received = connection.ReceivedBytes;
+                return await answer.WaitAsync(subscribeTimeout, connection.Dropped.Token);
+            }
+            catch (TimeoutException)
+            {
+                await Ping(connection);
 
-                try
+                if (!answer.IsCompleted)
                 {
-                    return await answer.WaitAsync(subscribeTimeout, connection.Dropped.Token);
+                    throw;
                 }
-                catch (TimeoutException) when (Environment.TickCount64 < deadline && !IsHoldingTooManyEvents(connection)
-                    && (connection.PausedAt >= started || connection.ReceivedBytes - received >= busyBytes))
-                {
-                    // While paused, the client does not read an answer either. If that lasts, the heartbeat timeout ends it.
-                }
+
+                return await answer;
             }
         }
 
-        // Until every request is answered, no event is handled, and the client reads on however many of them wait
-        private static bool IsHoldingTooManyEvents(Connection connection)
+        // Returns once the server has replied. ClientWebSocket cannot send a WebSocket ping, so this is a request for a method
+        // that the server does not have. It replies to that at once, with an error.
+        private static async Task Ping(Connection connection)
         {
-            return !connection.Subscribed.Task.IsCompleted && connection.Events.Count >= maxWaitingEvents;
+            string id = Guid.NewGuid().ToString();
+            TaskCompletionSource reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection.Pings[id] = reply;
+
+            Send(connection, new SubscriptionRequest { JsonRPC = "2.0", Method = "ping", ID = id });
+            await reply.Task.WaitAsync(connection.Dropped.Token);
         }
 
         private static bool IsTemporary(JsonElement error)

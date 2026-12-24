@@ -269,10 +269,11 @@ namespace com.attackforge.tests
             }
             else
             {
-                await connection.SendSlowly(Event(new { vulnerability_id = "large", text = new string('x', 400_000) }), 10, TimeSpan.FromMilliseconds(500));
+                await connection.SendSlowly(Event(new { vulnerability_id = "large", text = new string('x', 20_000) }), 10, TimeSpan.FromMilliseconds(500));
             }
 
             await connection.Send(new { jsonrpc = "2.0", id = again.GetProperty("id").GetString(), result = EventTypes(again) });
+            await AnswerPing(connection, await Receive(connection));
 
             if (handledSlowly)
             {
@@ -285,65 +286,27 @@ namespace com.attackforge.tests
             Assert.DoesNotContain("timed out", client.Output);
         }
 
-        [Fact]
-        public async Task WaitsLongerForAnAnswerWhenItWasNotReadingForPartOfTheTime()
-        {
-            string release = HoldEvents();
-            SetField("subscribeTimeout", 3);
-            SetField("maxWaitingEvents", 1);
-            StartClient();
-            MockConnection connection = await NextConnection();
-            await Refuse(connection, (await Receive(connection)).GetProperty("id").GetString(), -32001);
-            JsonElement again = await Receive(connection);
-
-            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
-            await SendWaitingEvents(connection);
-            await Task.Delay(1500, TestContext.Current.CancellationToken);
-            File.WriteAllText(release, "");
-            await client.WaitForOutput("\"vulnerability_id\": \"waiting-2\"");
-
-            // The first timeout ends in the meantime, when the client is reading again
-            await Task.Delay(2500, TestContext.Current.CancellationToken);
-            await connection.Send(new { jsonrpc = "2.0", id = again.GetProperty("id").GetString(), result = EventTypes(again) });
-            await client.WaitForOutput("Subscribed to the following events:");
-            Assert.DoesNotContain("timed out", client.Output);
-        }
-
         // No event is handled until every request is answered, so the events would pile up
-        [Theory]
-        [InlineData("maxSubscribeWait", 3, 20_000)]
-        [InlineData("maxWaitingEvents", 2, 20_000)]
-        [InlineData("subscribeTimeout", 1, 2000)]
-        public async Task ReconnectsWhenARequestIsNotAnsweredWhileEventsKeepArriving(string field, int value, int size)
+        [Fact]
+        public async Task ReconnectsWhenARequestIsNotAnsweredWhileEventsKeepArriving()
         {
             Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
             SetField("subscribeTimeout", 1);
-            SetField(field, value);
             StartClient();
             MockConnection connection = await NextConnection();
             await ConfirmSubscription(connection);
             string id = (await Receive(connection)).GetProperty("id").GetString();
 
-            await client.WaitFor("the timeout", async cancel =>
-            {
-                while (!client.Output.Contains("Subscription request " + id + " timed out"))
-                {
-                    try
-                    {
-                        await SendEvent(connection, new { vulnerability_id = "example", text = new string('x', size) });
-                    }
-                    catch (IOException)
-                    {
-                        // The client has dropped the connection
-                    }
+            await SendEvent(connection, new { vulnerability_id = "before" });
+            JsonElement ping = await Receive(connection);
+            await SendEvent(connection, new { vulnerability_id = "after" }, "2026-01-02T03:05:00.000Z");
+            Assert.DoesNotContain("timed out", client.Output);
+            await AnswerPing(connection, ping);
 
-                    await Task.Delay(200, cancel);
-                }
-
-                return true;
-            });
-
+            await client.WaitForOutput("Subscription request " + id + " timed out");
             await AcceptSubscriptions();
+            Assert.Equal(1, TimesHandled("before"));
+            Assert.Equal(1, TimesHandled("after"));
         }
 
         [Fact]
@@ -351,15 +314,19 @@ namespace com.attackforge.tests
         {
             SetField("subscribeTimeout", 1);
             StartClient();
-            string id = (await Receive(await NextConnection())).GetProperty("id").GetString();
+            MockConnection connection = await NextConnection();
+            string id = (await Receive(connection)).GetProperty("id").GetString();
 
             // The timeout, and then 1 second after the first failure and 2 after the second
             Stopwatch elapsed = Stopwatch.StartNew();
-            await Receive(await NextConnection());
+            await AnswerPing(connection, await Receive(connection));
+            connection = await NextConnection();
+            await Receive(connection);
             AssertWaited(2, elapsed);
             Assert.Contains("Subscription request " + id + " timed out", client.Output);
 
             elapsed.Restart();
+            await AnswerPing(connection, await Receive(connection));
             await AcceptSubscription();
             AssertWaited(3, elapsed);
         }
@@ -1599,6 +1566,13 @@ namespace com.attackforge.tests
         private static Task Refuse(MockConnection connection, string id, int code, string message = "refused")
         {
             return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message } });
+        }
+
+        // As the server does for a method that it does not have
+        private static Task AnswerPing(MockConnection connection, JsonElement ping)
+        {
+            Assert.Equal("ping", ping.GetProperty("method").GetString());
+            return Refuse(connection, ping.GetProperty("id").GetString(), -32601, "Method not found");
         }
 
         private async Task<JsonElement> ConfirmSubscription(MockConnection connection)

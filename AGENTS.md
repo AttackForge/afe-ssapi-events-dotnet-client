@@ -54,10 +54,12 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
   different replay position, with the event types that have it. A request refused with `-32603`, `-32000`
   or `-32001` is sent again on the same connection, after 1 second and then twice as long after each
-  further refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and
-  reconnects. The answer waits behind the events that the server sent before it, so the client waits another
-  30 seconds when at least 64 KiB arrived in that time, or when it stopped reading because too many events wait.
-  It waits 10 minutes at most, and not while 1000 events wait for the first answer to every request.
+  further refusal, up to 1 minute. Without an answer in 30 seconds, the client sends a ping.
+  The answer can be waiting behind the events that the server sent before it, and the reply to the ping then
+  waits behind the answer. If the reply arrives and the answer has not, the client drops the connection and
+  reconnects. The reply has no time limit: when nothing arrives, the heartbeat timeout ends the connection.
+  `ClientWebSocket` cannot send a WebSocket ping, so this is a request for a method, `ping`, that the server does
+  not have. The server replies to it at once, with an error.
   Any other error means that the request itself is wrong, so the client exits with code 1, once it
   has handled the events it received.
 - **Order of the requests:** the server sends the replay of the first request by itself, then those of the
