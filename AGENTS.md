@@ -68,8 +68,8 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
   customers to look for them.
 - `Notification()` runs on the thread that reads the socket. Slow work in it blocks heartbeat
   replies. An exception it throws is caught and reported as `JSON parse error - ignoring message`.
-- `SsApiEventParams` holds only `timestamp` and `data`. Any other field of an event is dropped unless
-  a property is added for it.
+- `SsApiEventParams` has properties for `timestamp`, `user` and `data`. Any other field of an event is
+  kept in `OtherFields`.
 - `ClientWebSocket` allows only one send at a time. Sending from integration code needs a lock shared
   with the existing sends.
 - The root project excludes `tests/` through `DefaultItemExcludes`. Without that it would compile the
