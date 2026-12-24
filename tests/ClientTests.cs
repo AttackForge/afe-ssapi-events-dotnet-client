@@ -576,6 +576,24 @@ namespace com.attackforge.tests
             Assert.All(Enumerable.Range(0, 6), second => Assert.Equal(1, TimesHandled("event-" + second)));
         }
 
+        // The file is not emptied before it is written
+        [Fact]
+        public async Task LeavesNothingOfLongerStoredContent()
+        {
+            string[] positions = { From + " vulnerability-created", From + " vulnerability-updated" };
+            Store(positions.Concat(Enumerable.Range(0, 20).Select(i => "2026-01-01T01:00:00.000Z old-hash-" + i + " vulnerability-created")).ToArray());
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await WaitUntilHandled(connection);
+
+            string[] lines = File.ReadAllText(StoredPath).Split('\n');
+            Assert.Equal(3, lines.Length);
+            Assert.Equal(ReplayTimestamp + " vulnerability-created", lines[0]);
+            Assert.Equal(positions[1], lines[1]);
+            Assert.Matches("^" + EventTimestamp + " [^ ]+ vulnerability-created$", lines[2]);
+        }
+
         // A file size limit of 0 fails writes in the same way as a full disk
         [Fact]
         public async Task KeepsTheStoredPositionsWhileTheDiskIsFull()
