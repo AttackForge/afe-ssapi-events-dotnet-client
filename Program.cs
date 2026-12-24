@@ -323,7 +323,9 @@ namespace com.attackforge
             }
         }
 
-        // Moves the position to before an event that a replay would leave out, until the event is handled
+        // Moves the position to before an event that a replay would leave out, until the event is handled.
+        // If that fails, the replay can include events that were handled but are no longer remembered. They are handled again,
+        // because nothing tells them from other late events, and skipping one of those would lose it.
         private static void IncludeInReplay(Replay replay, DateTimeOffset time)
         {
             DateTimeOffset from = time.AddMilliseconds(-1);
