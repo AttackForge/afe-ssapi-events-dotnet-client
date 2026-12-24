@@ -181,12 +181,13 @@ namespace com.attackforge
                         {
                             SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
 
+                            Notification(method.GetString(), payload);
+
+                            // Only once the event is handled, so that it is replayed if the client stops before then
                             if (payload.Timestamp != null)
                             {
                                 StoreReplayTimestamp(payload.Timestamp);
-			                }
-
-                            Notification(method.GetString(), payload);
+                            }
                         }
                         else if (methodExists && idExists)
                         {
