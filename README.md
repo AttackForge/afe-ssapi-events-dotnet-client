@@ -1,12 +1,12 @@
 # AttackForge Enterprise Self-Service Events API
-## .NET 5.0 Client v1.0.0
+## .NET 10 Client v1.0.0
 
   * [Git](https://github.com/AttackForge/afe-ssapi-events-dotnet-client.git)
   * [Support](https://support.attackforge.com/attackforge-enterprise/modules/self-service-events-api/getting-started)
 
 ## Overview
 
-This document will help you to get started with using the Self-Service Events API and a .NET 5.0 client.
+This document will help you to get started with using the Self-Service Events API and a .NET 10 client.
 
 You can use the Self-Service Events API to:
 
@@ -34,7 +34,7 @@ In order to access the Self-Service Events API, you must meet the following cond
 
   * You must have a valid Self-Service API key;
   * You must be provided with access to Events by the Administrators;
-  * You must have .NET 5.0 SDK installed
+  * You must have .NET 10 SDK installed
   * You must have Network access to your AttackForge Enterprise tenant
 
 Your key is static and does not expire. You can request a new key at any time within the application.
@@ -57,8 +57,8 @@ the Users module.
 
 ## Setting up your client
 
-### Step 1: Download the .NET 5.0 client
-You can download or clone the .NET 5.0 client from AttackForge public Git repository:
+### Step 1: Download the .NET 10 client
+You can download or clone the .NET 10 client from AttackForge public Git repository:
 
 #### Website
 * [Web](https://github.com/AttackForge/afe-ssapi-events-dotnet-client.git)
