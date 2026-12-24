@@ -97,8 +97,10 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   as earlier versions wrote, is valid and applies to every event type. A position later than the present
   time is limited to it, unless the file has a handled event of the type: the clock of the client is then
   behind. The file is overwritten in place, never emptied first, so a failed write keeps the positions it
-  holds. An event type with no valid stored position is replayed from `FROM`, or else from ten minutes
-  before the client started, which is stored when the first event arrives.
+  holds. It is written after each event, but with more than 100 remembered events in it and others waiting, only
+  once 1% as many have been handled, because each write takes longer the more it holds. If the client is killed
+  in between, those are handled again. An event type with no valid stored position is replayed from `FROM`, or
+  else from ten minutes before the client started, which is stored when the first event arrives.
 
 ## Conventions
 

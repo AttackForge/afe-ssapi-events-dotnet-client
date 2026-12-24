@@ -595,6 +595,42 @@ namespace com.attackforge.tests
             Assert.All(Enumerable.Range(0, 6), second => Assert.Equal(1, TimesHandled("event-" + second)));
         }
 
+        // Storing rewrites every event that a replay includes, so after each one the work would grow with the square of their number
+        [Fact]
+        public async Task DoesNotStoreEveryEventOfALargeBurst()
+        {
+            const int count = 1000;
+            string release = HoldEvents();
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+
+            for (int i = 0; i < count; i++)
+            {
+                await SendEvent(connection, new { vulnerability_id = "event-" + i });
+            }
+
+            await WaitForHeartbeatAnswer(connection);
+            long before = BytesWritten();
+            File.WriteAllText(release, "");
+            await WaitUntilHandled(connection);
+
+            // About 45 MB if each event were stored, and includes the output of the client
+            Assert.InRange(BytesWritten() - before, 0, 20_000_000);
+
+            // None is left out once no event is waiting
+            await client.WaitFor("every event to be stored", async cancel =>
+            {
+                while (File.ReadAllText(StoredPath).Split('\n').Length != count + 3)
+                {
+                    await Task.Delay(10, cancel);
+                }
+
+                return true;
+            });
+        }
+
         // The file is not emptied before it is written
         [Fact]
         public async Task LeavesNothingOfLongerStoredContent()
@@ -1098,6 +1134,13 @@ namespace com.attackforge.tests
             using Process prlimit = Process.Start("prlimit", new[] { "--pid", client.Id.ToString(), "--fsize=" + limit + ":unlimited" });
             prlimit.WaitForExit();
             Assert.Equal(0, prlimit.ExitCode);
+        }
+
+        // By the client, to files and to its output
+        private long BytesWritten()
+        {
+            string line = File.ReadLines("/proc/" + client.Id + "/io").Single(line => line.StartsWith("wchar: "));
+            return long.Parse(line.Substring("wchar: ".Length));
         }
 
         private static string Timestamp(DateTimeOffset time)
