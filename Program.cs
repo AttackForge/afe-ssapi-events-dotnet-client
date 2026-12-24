@@ -16,6 +16,9 @@ namespace com.attackforge
         static System.Timers.Timer heartbeatTimer;
         static volatile bool subscribed;
 
+        // Of the last event handled since the client started. Used when it reconnects, as the file may not be writable.
+        static string handledTimestamp = null;
+
         // 24 characters, the length that is stored
         static readonly string startTimestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'");
 
@@ -123,6 +126,11 @@ namespace com.attackforge
 
         private static string LoadReplayTimestamp()
         { 
+            if (handledTimestamp != null)
+            {
+                return handledTimestamp;
+            }
+
             string timestamp = startTimestamp;
 
             try
@@ -199,6 +207,7 @@ namespace com.attackforge
                             // Only once the event is handled, so that it is replayed if the client stops before then
                             if (payload.Timestamp != null)
                             {
+                                handledTimestamp = payload.Timestamp;
                                 StoreReplayTimestamp(payload.Timestamp);
                             }
                         }
