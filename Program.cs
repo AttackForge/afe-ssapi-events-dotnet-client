@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -25,6 +26,9 @@ namespace com.attackforge
 
         // Covers the TLS and WebSocket handshakes too, which a server or proxy may never complete
         static TimeSpan connectTimeout = TimeSpan.FromSeconds(30);
+
+        // Handled one at a time, in the order they arrive, on a thread of their own
+        static readonly BlockingCollection<(string Method, JsonElement Parameters)> receivedEvents = new BlockingCollection<(string Method, JsonElement Parameters)>();
 
         // Read from .replay_timestamp only once, as the file may not be writable
         static Replay replay = null;
@@ -65,6 +69,8 @@ namespace com.attackforge
                 Console.WriteLine("No heartbeat received - dropping the connection");
                 TerminateWebSocket(watchedSocket);
             };
+
+            new Thread(HandleEvents) { IsBackground = true }.Start();
 
             // A loop, because connecting again from within Connect() would add to the stack each time
             while (true)
@@ -152,6 +158,23 @@ namespace com.attackforge
         private static DateTimeOffset? ParseTimestamp(string timestamp)
         {
             return DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) ? time : null;
+        }
+
+        // Not on the thread that reads the socket, which has to answer heartbeats while Notification() works
+        private static void HandleEvents()
+        {
+            foreach ((string method, JsonElement parameters) in receivedEvents.GetConsumingEnumerable())
+            {
+                try
+                {
+                    HandleEvent(method, parameters);
+                }
+                catch (Exception e)
+                {
+                    Console.WriteLine("Failed to handle event - continuing with the next");
+                    Console.WriteLine(e);
+                }
+            }
         }
 
         private static void HandleEvent(string method, JsonElement parameters)
@@ -284,7 +307,7 @@ namespace com.attackforge
 
                         if (methodExists && parametersExists && !idExists)
                         {
-                            HandleEvent(method.GetString(), parameters);
+                            receivedEvents.Add((method.GetString(), parameters));
                         }
                         else if (methodExists && idExists)
                         {
