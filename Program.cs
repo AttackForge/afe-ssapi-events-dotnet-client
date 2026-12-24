@@ -861,7 +861,8 @@ namespace com.attackforge
         }
 
         // Returns once the server has replied. ClientWebSocket cannot send a WebSocket ping, so this is a request for a method
-        // that the server does not have. It replies to that at once, with an error.
+        // that the server does not have. Every version of the Events API replies to that at once, with an error that has the id of
+        // the request, so the wait needs no time limit of its own.
         private static async Task Ping(Connection connection)
         {
             string id = Guid.NewGuid().ToString();
