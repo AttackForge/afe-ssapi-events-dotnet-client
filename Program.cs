@@ -252,6 +252,7 @@ namespace com.attackforge
                     // Not replayed, because it would fail again each time and hold back the later events
                     Console.WriteLine("Failed to read event - skipping it");
                     Console.WriteLine(e);
+                    StoreHandledEvents(connection);
                     continue;
                 }
 
@@ -329,12 +330,7 @@ namespace com.attackforge
                     RememberEvent(replay, position, hash, time.Value);
                 }
 
-                // Rewrites every stored event, so in a large burst not after each one: up to 1% of them can be handled again
-                // if the client stops before the next time
-                if (unstoredEvents > storedEvents / 100 || (unstoredEvents > 0 && connection.Events.Count == 0))
-                {
-                    StoreReplays();
-                }
+                StoreHandledEvents(connection);
             }
 
             if (unstoredEvents > 0)
@@ -637,6 +633,16 @@ namespace com.attackforge
 
                     message.SetLength(0);
                 }
+            }
+        }
+
+        // Rewrites every stored event, so in a large burst not after each one: up to 1% of them can be handled again
+        // if the client stops before the next time
+        private static void StoreHandledEvents(Connection connection)
+        {
+            if (unstoredEvents > storedEvents / 100 || (unstoredEvents > 0 && connection.Events.Count == 0))
+            {
+                StoreReplays();
             }
         }
 

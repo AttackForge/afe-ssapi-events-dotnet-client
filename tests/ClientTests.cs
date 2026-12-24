@@ -439,9 +439,7 @@ namespace com.attackforge.tests
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
 
-            await connection.SendText(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
-                "{\"timestamp\":1767323045678,\"data\":{\"vulnerability_id\":\"unreadable\"}}}");
+            await SendUnreadableEvent(connection);
             await SendEvent(connection, new { vulnerability_id = "example" });
 
             await client.WaitForOutput("\"vulnerability_id\": \"example\"");
@@ -777,15 +775,28 @@ namespace com.attackforge.tests
             Assert.InRange(BytesWritten() - before, 0, 20_000_000);
 
             // None is left out once no event is waiting
-            await client.WaitFor("every event to be stored", async cancel =>
-            {
-                while (File.ReadAllText(StoredPath).Split('\n').Length != count + 3)
-                {
-                    await Task.Delay(10, cancel);
-                }
+            await WaitForStoredLines(count + 3);
+        }
 
-                return true;
-            });
+        [Fact]
+        public async Task StoresTheLastEventOfABurstThatEndsWithOneThatCannotBeRead()
+        {
+            // So many that the client does not store an event while another is waiting
+            const int count = 150;
+            environment["EVENTS"] = "vulnerability-created";
+            Store(Enumerable.Range(0, count).Select(i => EventTimestamp + " hash-" + i + " vulnerability-created")
+                .Prepend(ReplayTimestamp + " vulnerability-created").ToArray());
+            StartClient();
+            MockConnection connection = await NextConnection();
+
+            // Handled only once the subscription is confirmed, so all are waiting by then. The first is always stored.
+            await SendEvent(connection, new { vulnerability_id = "first" });
+            await SendEvent(connection, new { vulnerability_id = "last" });
+            await SendUnreadableEvent(connection);
+            await ConfirmSubscription(connection);
+
+            await client.WaitForOutput("Failed to read event - skipping it");
+            await WaitForStoredLines(count + 3);
         }
 
         // The file is not emptied before it is written
@@ -1397,6 +1408,24 @@ namespace com.attackforge.tests
                 @params = new { timestamp, data }
             });
         }
+
+        // Its timestamp is not a string
+        private static Task SendUnreadableEvent(MockConnection connection)
+        {
+            return connection.SendText(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
+                "{\"timestamp\":1767323045678,\"data\":{\"vulnerability_id\":\"unreadable\"}}}");
+        }
+
+        private Task WaitForStoredLines(int count) => client.WaitFor(count + " stored lines", async cancel =>
+        {
+            while (File.ReadAllText(StoredPath).Split('\n').Length != count)
+            {
+                await Task.Delay(10, cancel);
+            }
+
+            return true;
+        });
 
         // Far enough apart that the client no longer remembers the first once it has handled the second
         private static async Task SendWaitingEvents(MockConnection connection)
