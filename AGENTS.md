@@ -59,7 +59,7 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
   length of `2024-01-01T00:00:00.000Z`. It is stored after `Notification()` returns, so an event
   can be delivered twice if the client stops in between. An event whose handler throws is replayed
   only if the client reconnects before a later event is stored. With neither a stored timestamp nor
-  `FROM`, the current time is stored and sent.
+  `FROM`, the client sends the time it started, and stores it when the first event arrives.
 
 ## Conventions
 

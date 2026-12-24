@@ -16,6 +16,9 @@ namespace com.attackforge
         static System.Timers.Timer heartbeatTimer;
         static volatile bool subscribed;
 
+        // 24 characters, the length that is stored
+        static readonly string startTimestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'");
+
 
         static void Notification(String method, SsApiEventParams parameters)
         {
@@ -120,8 +123,7 @@ namespace com.attackforge
 
         private static string LoadReplayTimestamp()
         { 
-            // 24 characters, the length that is stored
-            string timestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'");
+            string timestamp = startTimestamp;
 
             try
             {
@@ -147,11 +149,6 @@ namespace com.attackforge
                 {
                     timestamp = Environment.GetEnvironmentVariable("FROM");
                     Console.WriteLine("Loaded replay timestamp from environment: {0}", timestamp);
-                }
-                else
-                {
-                    // So that a restart before the first event is handled does not skip events
-                    StoreReplayTimestamp(timestamp);
                 }
             }
 
@@ -190,6 +187,12 @@ namespace com.attackforge
                         if (methodExists && parametersExists && !idExists)
                         {
                             SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
+
+                            // So that a client that stops while handling its first event does not skip it when restarted
+                            if (Environment.GetEnvironmentVariable("FROM") == null && !File.Exists(".replay_timestamp"))
+                            {
+                                StoreReplayTimestamp(startTimestamp);
+                            }
 
                             Notification(method.GetString(), payload);
 
