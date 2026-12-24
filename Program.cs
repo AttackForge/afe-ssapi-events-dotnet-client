@@ -23,8 +23,9 @@ namespace com.attackforge
         static TimeSpan subscribeTimeout = TimeSpan.FromSeconds(30);
 
         // The answer waits behind the events that the server sent before it, so the client waits for as long again when at least
-        // this many bytes arrived in that time. Heartbeats alone stay below it, so a request that is never answered is noticed.
-        const int busyBytes = 1024;
+        // this many bytes arrived in that time. A large event on a slow link does, but the usual live events stay below it, so that
+        // a request that is never answered is noticed.
+        const int busyBytes = 64 * 1024;
 
         // The longest it waits in all, because events that keep arriving can also hide that a request is never answered
         static TimeSpan maxSubscribeWait = TimeSpan.FromMinutes(10);

@@ -269,7 +269,7 @@ namespace com.attackforge.tests
             }
             else
             {
-                await connection.SendSlowly(Event(new { vulnerability_id = "large", text = new string('x', 20_000) }), 10, TimeSpan.FromMilliseconds(500));
+                await connection.SendSlowly(Event(new { vulnerability_id = "large", text = new string('x', 400_000) }), 10, TimeSpan.FromMilliseconds(500));
             }
 
             await connection.Send(new { jsonrpc = "2.0", id = again.GetProperty("id").GetString(), result = EventTypes(again) });
@@ -311,9 +311,10 @@ namespace com.attackforge.tests
 
         // No event is handled until every request is answered, so the events would pile up
         [Theory]
-        [InlineData("maxSubscribeWait", 3)]
-        [InlineData("maxWaitingEvents", 2)]
-        public async Task ReconnectsWhenARequestIsNotAnsweredWhileEventsKeepArriving(string field, int value)
+        [InlineData("maxSubscribeWait", 3, 20_000)]
+        [InlineData("maxWaitingEvents", 2, 20_000)]
+        [InlineData("subscribeTimeout", 1, 2000)]
+        public async Task ReconnectsWhenARequestIsNotAnsweredWhileEventsKeepArriving(string field, int value, int size)
         {
             Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
             SetField("subscribeTimeout", 1);
@@ -329,7 +330,7 @@ namespace com.attackforge.tests
                 {
                     try
                     {
-                        await SendEvent(connection, new { vulnerability_id = "example", text = new string('x', 2000) });
+                        await SendEvent(connection, new { vulnerability_id = "example", text = new string('x', size) });
                     }
                     catch (IOException)
                     {
