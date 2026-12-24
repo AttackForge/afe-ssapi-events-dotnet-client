@@ -231,9 +231,21 @@ namespace com.attackforge
 
             foreach ((string method, JsonElement parameters) in connection.Events.GetConsumingEnumerable())
             {
-                DateTimeOffset? time = parameters.TryGetProperty("timestamp", out JsonElement timestamp) && timestamp.ValueKind == JsonValueKind.String
-                    ? ParseTimestamp(timestamp.GetString())
-                    : null;
+                SsApiEventParams eventParameters;
+
+                try
+                {
+                    eventParameters = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
+                }
+                catch (Exception e)
+                {
+                    // Not replayed, because it would fail again each time and hold back the later events
+                    Console.WriteLine("Failed to read event - skipping it");
+                    Console.WriteLine(e);
+                    continue;
+                }
+
+                DateTimeOffset? time = ParseTimestamp(eventParameters.Timestamp);
 
                 // A replayed event has the same hash, unless the user's access to its fields has changed. It is then handled again.
                 // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
@@ -270,7 +282,7 @@ namespace com.attackforge
                 {
                     try
                     {
-                        Notification(method, JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText()));
+                        Notification(method, eventParameters);
                         ClearFailures(method, time);
                     }
                     catch (Exception e)
