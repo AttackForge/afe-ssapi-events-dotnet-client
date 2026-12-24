@@ -110,8 +110,9 @@ Your code will replace the following section within this file:
   failure on, the client asks for the events of another type first each time it reconnects, until the update
   succeeds. With several event types, that can take a few more failures.
   * The same event can arrive more than once, for example when the client stops while handling it, or when
-  your access to some of its fields changes before it is replayed. Make sure that your code can handle an
-  event twice.
+  your access to some of its fields changes before it is replayed. When an event arrives over ten minutes late
+  and your code fails to handle it, older events than the client remembers can arrive again with it. Make sure
+  that your code can handle an event twice.
   * The client does not limit how long `Notification()` can take. While it runs, no other event is handled,
   and the client does not reconnect if the connection drops. Set a time limit on any request your code makes.
 
