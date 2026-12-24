@@ -257,6 +257,12 @@ namespace com.attackforge
 
                 DateTimeOffset? time = ParseTimestamp(eventParameters.Timestamp);
 
+                // A time of 0 was not set. Only FROM can ask for a replay from there.
+                if (time == DateTimeOffset.UnixEpoch)
+                {
+                    time = null;
+                }
+
                 // A replayed event has the same hash, unless the user's access to its fields has changed. It is then handled again.
                 // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
                 string hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(method + "\n" + parameters.GetRawText())));
@@ -352,7 +358,8 @@ namespace com.attackforge
                 from = Earliest(from, Latest(time - replayOverlap, start));
             }
 
-            replay.From = from;
+            // One from before 1970 is not valid when it is loaded
+            replay.From = Latest(from, DateTimeOffset.UnixEpoch);
             replaysStored = false;
         }
 

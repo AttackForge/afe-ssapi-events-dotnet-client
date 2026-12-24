@@ -617,6 +617,7 @@ namespace com.attackforge.tests
         // The clock of the client can be ahead, and others before the first event can still arrive
         [Theory]
         [InlineData(null, EventTimestamp, ReplayTimestamp)]
+        [InlineData(null, "1970-01-01T00:05:00.000Z", "1970-01-01T00:00:00.000Z")]
         [InlineData("2026-01-02T03:00:00.000Z", EventTimestamp, "2026-01-02T03:00:00.000Z")]
         [InlineData(EventTimestamp, "2026-01-02T03:04:05.578Z", "2026-01-02T03:04:05.577Z")]
         public async Task MovesTheStartToBeforeTheFirstEvent(string from, string timestamp, string expected)
@@ -656,6 +657,7 @@ namespace com.attackforge.tests
         // Such as the zero time of a server that did not set it
         [Theory]
         [InlineData("0001-01-01T00:00:00Z")]
+        [InlineData("1970-01-01T00:00:00.000Z")]
         [InlineData("not a time")]
         public async Task HandlesAnEventWithoutAValidTimestamp(string timestamp)
         {
