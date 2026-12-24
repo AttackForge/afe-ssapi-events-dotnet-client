@@ -133,8 +133,9 @@ each type later than its position, and skips those it remembers handling.
   events sent while the client was stopped are missed unless you set `FROM`.
   * Run each copy of the client from its own directory, so that they do not share the file.
   * An event that AttackForge sends over ten minutes late is missed if it was sent while the client was not
-  connected, or was still unread when the connection ended because too many events were waiting. Its timestamp can
-  then be earlier than the position. Keep `Notification()` fast to make the second case unlikely.
+  connected, or if the client had not read it when the connection ended, for example because too many events were
+  waiting. Its timestamp can then be earlier than the position. The second case is unlikely while `Notification()`
+  keeps up with the events.
 
 ## Troubleshooting
 
