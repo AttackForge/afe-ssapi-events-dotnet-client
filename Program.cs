@@ -665,7 +665,8 @@ namespace com.attackforge
         }
 
         // Returns once few enough events wait to be handled, or the connection has to end. Does not wait before every subscribe
-        // request is answered: no event is handled until then, and an answer can come after the events.
+        // request is answered: no event is handled until then, and an answer can come after events. Usually few, because the client
+        // sends the requests together, and the server answers each one without waiting for a replay to end.
         // While it waits, the client does not read heartbeats either. If no event is handled until the heartbeat timeout, the
         // connection drops. The replay has the events not read, except one published over ten minutes late: the position does not
         // move back for an event that the client has not read. The same goes for events missed while there is no connection.
