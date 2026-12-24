@@ -55,7 +55,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   different replay position, with the event types that have it. A request refused with `-32603`, `-32000`
   or `-32001` is sent again on the same connection, after 1 second and then twice as long after each
   further refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and
-  reconnects. Any other error means that the request itself is wrong, so the client exits with code 1.
+  reconnects. Any other error means that the request itself is wrong, so the client exits with code 1, once it
+  has handled the events it received.
 - **Order of the requests:** the server sends the replay of the first request by itself, then those of the
   others merged in the order of their timestamps, so events keep their order within a type but not always
   between types. The type of an event that `Notification()` failed to handle twice gets a request of its
@@ -64,8 +65,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   One failure can be temporary, and does not change the order.
 - **Events:** messages with a `method` and no `id` are events. Each connection has a thread that passes them
   to `Notification(method, parameters)`, one at a time and in the order they arrive. It starts once every
-  request is answered, and a temporary refusal counts as an answer. The client reconnects only when this thread
-  has handled the events it received, because they decide where the replay starts.
+  request is answered, and a refusal counts as an answer. The client reconnects only when this thread has
+  handled the events it received, because they decide where the replay starts.
 - **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
   after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
   doubles with each further failure of the same event, up to 1 minute. An event that does not fit
