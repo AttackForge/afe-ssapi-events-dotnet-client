@@ -215,6 +215,24 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        [Fact]
+        public async Task ReplaysFromTheLastEventWhenItsTimestampCannotBeStored()
+        {
+            // A directory of that name can be neither read nor written as a file
+            Directory.CreateDirectory(Path.Combine(directory, ".replay_timestamp"));
+
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await client.WaitForOutput("Failed to store replay timestamp");
+
+            connection.Drop();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+        }
+
         // Events sent while the client is stopped would otherwise be lost
         [Fact]
         public async Task ReplaysFromTheFirstStartWhenTheFirstEventWasNotHandled()
