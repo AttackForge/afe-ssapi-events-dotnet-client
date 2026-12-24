@@ -366,18 +366,34 @@ namespace com.attackforge.tests
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
         }
 
+        // As when the server cuts off text in the middle of an emoji. .NET can neither read nor print half of a surrogate pair.
+        [Fact]
+        public async Task ReplacesHalfOfASurrogatePairInAnEvent()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await connection.SendText(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":{\"timestamp\":\"" + EventTimestamp + "\",\"data\":{" +
+                @"""high"":""a\uD83D"",""low"":""\ude00b"",""twice"":""\ud83d\ud83d\ude00"",""escaped"":""\\ud83d""}}}");
+
+            // Notification() prints JSON, in which these characters are escaped
+            await client.WaitForOutput(@"""high"": ""a\uFFFD""");
+            await client.WaitForOutput(@"""low"": ""\uFFFDb""");
+            await client.WaitForOutput(@"""twice"": ""\uFFFD\uD83D\uDE00""");
+            await client.WaitForOutput(@"""escaped"": ""\\ud83d""");
+        }
+
         // Replaying it would give the same result, and hold back the later events for good
-        [Theory]
-        [InlineData("1767323045678")]
-        [InlineData("\"\\ud800\"")]
-        public async Task SkipsAnEventThatCannotBeRead(string timestamp)
+        [Fact]
+        public async Task SkipsAnEventThatCannotBeRead()
         {
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
 
             await connection.SendText(
                 "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
-                "{\"timestamp\":" + timestamp + ",\"data\":{\"vulnerability_id\":\"unreadable\"}}}");
+                "{\"timestamp\":1767323045678,\"data\":{\"vulnerability_id\":\"unreadable\"}}}");
             await SendEvent(connection, new { vulnerability_id = "example" });
 
             await client.WaitForOutput("\"vulnerability_id\": \"example\"");
@@ -855,11 +871,12 @@ namespace com.attackforge.tests
         public async Task ReturnsToTheNormalOrderWhenAFailedEventSucceedsWithOtherFields()
         {
             Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            HoldEvents();
             StartClient();
 
             for (int i = 0; i < 2; i++)
             {
-                await SendUnprintableEvent((await AcceptSubscription()).Item1);
+                await SendEvent((await AcceptSubscription()).Item1, new { vulnerability_id = StartupHook.FailingEvent });
             }
 
             (MockConnection connection, JsonElement first) = await AcceptSubscription();
@@ -1029,6 +1046,7 @@ namespace com.attackforge.tests
                 environment.Remove("FROM");
             }
 
+            HoldEvents();
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
             await SendEvent(connection, new { vulnerability_id = "example" });
@@ -1036,7 +1054,7 @@ namespace com.attackforge.tests
             await WaitUntilHandled(connection);
             File.Delete(StoredPath);
 
-            await SendUnprintableEvent(connection);
+            await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent });
             await client.WaitForOutput("Failed to handle event");
             client.Dispose();
 
@@ -1313,14 +1331,6 @@ namespace com.attackforge.tests
             string id = "last-" + Guid.NewGuid();
             await SendEvent(connection, new { vulnerability_id = id }, null);
             await client.WaitForOutput("\"vulnerability_id\": \"" + id + "\"");
-        }
-
-        // Makes Notification() throw, as it prints the event: half of a surrogate pair cannot be printed
-        private static Task SendUnprintableEvent(MockConnection connection, string timestamp = EventTimestamp)
-        {
-            return connection.SendText(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
-                "{\"timestamp\":\"" + timestamp + "\",\"data\":{\"vulnerability_title\":\"\\ud800\"}}}");
         }
 
         private static string ReplayedFrom(JsonElement subscription)
