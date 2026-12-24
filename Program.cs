@@ -369,6 +369,7 @@ namespace com.attackforge
 
 
                 await subscribedSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
+                // The server answers before it sends any event, so a slow Notification() cannot use up this time
                 Task completed = await Task.WhenAny(subscriptionCompletionSource.Task, Task.Delay(5000, connectionDropped));
 
                 if (completed == subscriptionCompletionSource.Task)
