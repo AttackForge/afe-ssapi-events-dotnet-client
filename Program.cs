@@ -299,6 +299,9 @@ namespace com.attackforge
                 }
             }
 
+            // Started again once there is a new connection, which it could otherwise drop while connecting
+            heartbeatTimer.Stop();
+
             connectionDropped.Cancel();
 
             // A server that drops every connection before it answers would otherwise be retried without pause

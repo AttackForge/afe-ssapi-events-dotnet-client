@@ -280,6 +280,22 @@ namespace com.attackforge.tests
             Assert.Contains("No heartbeat received", client.Output);
         }
 
+        // Takes over 31 seconds, as above
+        [Fact]
+        public async Task IgnoresTheHeartbeatTimeoutDuringAnOutage()
+        {
+            StartClient();
+            await AcceptSubscription();
+            await client.WaitForOutput("Subscribed to the following events:");
+
+            // Drops the connection and refuses new ones
+            server.Dispose();
+            await Task.Delay(TimeSpan.FromSeconds(33), TestContext.Current.CancellationToken);
+
+            Assert.Contains("failed", client.Output);
+            Assert.DoesNotContain("No heartbeat received", client.Output);
+        }
+
         private void StartClient() => client = new ClientProcess(directory, environment);
 
         private Task<MockConnection> NextConnection() => client.WaitFor("a connection", server.NextConnection);

@@ -25,8 +25,8 @@ The tests send made-up events to the real `Notification()`, so in a copy with in
 run that code too. The client gets only the environment variables the tests set, not those of the
 shell. The event tests rely on `Notification()` printing the event.
 
-The test of the 31 second heartbeat timeout waits for it, so the whole suite takes about 45 seconds.
-Leave that test out with `-method- "*GoesSilent*"`.
+Two tests wait for the 31 second heartbeat timeout, so the whole suite takes about 85 seconds. Leave
+them out with `-method- "*GoesSilent*" -method- "*DuringAnOutage*"`.
 
 ## Configuration
 
