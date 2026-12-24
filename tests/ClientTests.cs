@@ -1572,6 +1572,8 @@ namespace com.attackforge.tests
         private static Task AnswerPing(MockConnection connection, JsonElement ping)
         {
             Assert.Equal("ping", ping.GetProperty("method").GetString());
+            // JSON-RPC allows only an object or an array
+            Assert.False(ping.TryGetProperty("params", out _));
             return Refuse(connection, ping.GetProperty("id").GetString(), -32601, "Method not found");
         }
 
