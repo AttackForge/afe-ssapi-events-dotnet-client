@@ -45,7 +45,8 @@ The logic is in `Program.cs`; the other files at the root are the message types.
 package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. It
-  exits with code 1 if the request fails or gets no response within 5 seconds.
+  exits with code 1 if the request fails or gets no response within 5 seconds. If the connection
+  drops first, it reconnects and subscribes again.
 - **Events:** messages with a `method` and no `id` are events, and go to
   `Notification(method, parameters)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31

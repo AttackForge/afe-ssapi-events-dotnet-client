@@ -40,7 +40,7 @@ namespace com.attackforge
 
             heartbeatTimer.Elapsed += (source, e) =>
             {
-                TerminateWebSocket();
+                TerminateWebSocket(webSocket);
             };
 
             Connect();
@@ -93,10 +93,12 @@ namespace com.attackforge
 
                 Console.WriteLine("success");
 
-                Subscribe();
+                CancellationTokenSource connectionDropped = new CancellationTokenSource();
+
+                Subscribe(connectionDropped.Token);
                 Heartbeat();
 
-                StartReceiving();
+                StartReceiving(connectionDropped);
             }
             catch (Exception e)
             {
@@ -211,7 +213,7 @@ namespace com.attackforge
                                 catch
                                 {
                                     Console.WriteLine("Failed to respond to Heartbeat");
-                                    TerminateWebSocket();
+                                    TerminateWebSocket(webSocket);
                                 }
 			                }
                         }
@@ -251,7 +253,7 @@ namespace com.attackforge
             }
         }
 
-        private static void StartReceiving()
+        private static void StartReceiving(CancellationTokenSource connectionDropped)
         {
             bool run = true;
 
@@ -286,6 +288,8 @@ namespace com.attackforge
                 }
             }
 
+            connectionDropped.Cancel();
+
             Connect();
         }
 
@@ -313,8 +317,11 @@ namespace com.attackforge
 	        }
 	    }
 
-        private static async void Subscribe()
+        private static async void Subscribe(CancellationToken connectionDropped)
         {
+            // The client may have reconnected, and replaced webSocket, by the time the request fails
+            ClientWebSocket subscribedSocket = webSocket;
+
             string[] events = Environment.GetEnvironmentVariable("EVENTS").Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
             Guid requestId = Guid.NewGuid();
@@ -337,8 +344,8 @@ namespace com.attackforge
                 pendingRequests.Add(requestId.ToString(), subscriptionCompletionSource);
 
 
-                await webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
-                Task completed = await Task.WhenAny(subscriptionCompletionSource.Task, Task.Delay(5000));
+                await subscribedSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
+                Task completed = await Task.WhenAny(subscriptionCompletionSource.Task, Task.Delay(5000, connectionDropped));
 
                 if (completed == subscriptionCompletionSource.Task)
                 {
@@ -355,6 +362,11 @@ namespace com.attackforge
                         Environment.Exit(1);
 		            }
                 }
+                else if (connectionDropped.IsCancellationRequested)
+                {
+                    pendingRequests.Remove(requestId.ToString());
+                    Console.WriteLine("Connection dropped before subscription request {0} was answered", requestId.ToString());
+                }
                 else
                 {
                     pendingRequests.Remove(requestId.ToString());
@@ -367,16 +379,16 @@ namespace com.attackforge
                 pendingRequests.Remove(requestId.ToString());
 
                 Thread.Sleep(1000);
-                TerminateWebSocket();
+                TerminateWebSocket(subscribedSocket);
             }
         }
 
-        private static void TerminateWebSocket()
+        private static void TerminateWebSocket(ClientWebSocket socket)
         {
             try
             {
-                webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", new CancellationTokenSource().Token).Wait();
-                webSocket.Abort();
+                socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", new CancellationTokenSource().Token).Wait();
+                socket.Abort();
             }
             catch { }
         }

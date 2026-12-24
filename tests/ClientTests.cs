@@ -217,6 +217,23 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        [Fact]
+        public async Task KeepsRunningWhenTheConnectionDropsWhileSubscribing()
+        {
+            StartClient();
+            MockConnection dropped = await NextConnection();
+            await Receive(dropped);
+            dropped.Drop();
+
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            // Longer than the 5 seconds that the client waits for the reply
+            await Task.Delay(6000, TestContext.Current.CancellationToken);
+
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
+        }
+
         private void StartClient() => client = new ClientProcess(directory, environment);
 
         private Task<MockConnection> NextConnection() => client.WaitFor("a connection", server.NextConnection);
