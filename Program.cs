@@ -22,6 +22,10 @@ namespace com.attackforge
         // The server answers without waiting for a replay to end, so a long one does not use up this time
         static TimeSpan subscribeTimeout = TimeSpan.FromSeconds(30);
 
+        // The answer waits behind the events that the server sent before it, so the client waits for as long again when at least
+        // this many bytes arrived in that time. Heartbeats alone stay below it, so a request that is never answered is noticed.
+        const int busyBytes = 1024;
+
         // How long the client goes without any data before it connects again. The server sends a heartbeat every 30 seconds.
         static TimeSpan heartbeatTimeout = TimeSpan.FromSeconds(31);
 
@@ -645,6 +649,7 @@ namespace com.attackforge
                     return;
                 }
 
+                connection.ReceivedBytes += result.Count;
                 message.Write(buffer, 0, result.Count);
 
                 if (result.EndOfMessage)
@@ -787,7 +792,7 @@ namespace com.attackforge
                         ID = requestId
                     });
 
-                    JsonRpcResponse response = await answer.Task.WaitAsync(subscribeTimeout, connection.Dropped.Token);
+                    JsonRpcResponse response = await WaitForAnswer(connection, answer.Task);
 
                     if (response.Error == null)
                     {
@@ -818,6 +823,24 @@ namespace com.attackforge
                 Console.WriteLine("Subscription request {0} could not be sent - reconnecting", requestId);
                 Console.WriteLine(e.Message);
                 connection.Drop();
+            }
+        }
+
+        // Throws a TimeoutException when no answer arrives in time, although the client reads and few events arrive
+        private static async Task<JsonRpcResponse> WaitForAnswer(Connection connection, Task<JsonRpcResponse> answer)
+        {
+            while (true)
+            {
+                long received = connection.ReceivedBytes;
+
+                try
+                {
+                    return await answer.WaitAsync(subscribeTimeout, connection.Dropped.Token);
+                }
+                catch (TimeoutException) when (connection.IsPaused || connection.ReceivedBytes - received >= busyBytes)
+                {
+                    // While paused, the client does not read an answer either. If that lasts, the heartbeat timeout ends it.
+                }
             }
         }
 

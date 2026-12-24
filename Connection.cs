@@ -29,6 +29,15 @@ namespace com.attackforge
         // True while the client does not read, because too many events wait to be handled
         public volatile bool IsPaused;
 
+        // Written only by the thread that reads the socket
+        public long ReceivedBytes
+        {
+            get => Interlocked.Read(ref receivedBytes);
+            set => Interlocked.Exchange(ref receivedBytes, value);
+        }
+
+        private long receivedBytes;
+
         // Drops the connection when nothing arrives in time
         public Timer HeartbeatTimer { get; }
 
