@@ -429,6 +429,21 @@ namespace com.attackforge.tests
             Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
         }
 
+        [Theory]
+        [InlineData("")]
+        [InlineData("not a time")]
+        [InlineData("yesterday vulnerability-created")]
+        public async Task UsesFromWhenTheStoredContentIsNotValid(string content)
+        {
+            Store(content);
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(From, ReplayedFrom(subscription));
+            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
+            Assert.Contains("Invalid timestamp stored", client.Output);
+        }
+
         // A handled event shows that the position is right, and that the clock of the client is behind
         [Theory]
         [InlineData(false, false)]
