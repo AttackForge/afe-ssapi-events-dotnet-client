@@ -465,6 +465,77 @@ namespace com.attackforge.tests
             Assert.Equal(1, TimesHandled(StartupHook.SlowEvent));
         }
 
+        [Fact]
+        public async Task StopsReadingWhileTooManyEventsWait()
+        {
+            string release = HoldEvents();
+            SetField("maxWaitingEvents", 2);
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await client.WaitForOutput("params\n");
+            await SendWaitingEvents(connection);
+
+            Task answered = WaitForHeartbeatAnswer(connection);
+            await Task.Delay(1500, TestContext.Current.CancellationToken);
+            Assert.False(answered.IsCompleted);
+
+            File.WriteAllText(release, "");
+            await answered;
+            await WaitUntilHandled(connection);
+
+            foreach (string id in new[] { StartupHook.SlowEvent, "waiting-1", "waiting-2" })
+            {
+                Assert.Equal(1, TimesHandled(id));
+            }
+        }
+
+        [Fact]
+        public async Task ReplaysTheEventsNotReadWhenTooManyWaitUntilTheHeartbeatTimeout()
+        {
+            string release = HoldEvents();
+            SetField("maxWaitingEvents", 1);
+            SetField("heartbeatTimeout", 2);
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await client.WaitForOutput("params\n");
+            await SendWaitingEvents(connection);
+            await client.WaitForOutput("Too many events are waiting");
+            await AssertNoConnectionUntilReleased(release);
+
+            // The second waiting event was not read, so the position is that of the first
+            (connection, JsonElement subscription) = await AcceptSubscription();
+            Assert.Equal("2026-01-02T03:50:00.000Z", ReplayedFrom(subscription));
+            Assert.Equal(0, TimesHandled("waiting-2"));
+
+            await SendWaitingEvents(connection);
+            await WaitUntilHandled(connection);
+
+            foreach (string id in new[] { StartupHook.SlowEvent, "waiting-1", "waiting-2" })
+            {
+                Assert.Equal(1, TimesHandled(id));
+            }
+        }
+
+        // No event is handled until then, so the client would never read the answer
+        [Fact]
+        public async Task DoesNotLimitTheWaitingEventsBeforeTheSubscriptionIsAnswered()
+        {
+            SetField("maxWaitingEvents", 1);
+            StartClient();
+            MockConnection connection = await NextConnection();
+
+            await SendWaitingEvents(connection);
+            await ConfirmSubscription(connection);
+            await WaitUntilHandled(connection);
+
+            Assert.Equal(1, TimesHandled("waiting-1"));
+            Assert.Equal(1, TimesHandled("waiting-2"));
+        }
+
         // They decide where the replay starts
         [Fact]
         public async Task HandlesTheEventsThatWaitBeforeItReconnectsAndOnlyOnce()
@@ -756,6 +827,7 @@ namespace com.attackforge.tests
         {
             const int count = 1000;
             string release = HoldEvents();
+            SetField("maxWaitingEvents", count + 1);
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
 

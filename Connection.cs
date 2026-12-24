@@ -26,6 +26,9 @@ namespace com.attackforge
         // Makes the client exit once the connection has dropped, but only when it has handled the events it received
         public bool RequestIsWrong { get; set; }
 
+        // True while the client does not read, because too many events wait to be handled
+        public volatile bool IsPaused;
+
         // Drops the connection when nothing arrives in time
         public Timer HeartbeatTimer { get; }
 
@@ -39,7 +42,9 @@ namespace com.attackforge
         {
             HeartbeatTimer = new Timer(_ =>
             {
-                Console.WriteLine("No heartbeat received - dropping the connection");
+                Console.WriteLine(IsPaused
+                    ? "Too many events are waiting - reconnecting once they are handled"
+                    : "No heartbeat received - dropping the connection");
                 Drop();
             });
         }

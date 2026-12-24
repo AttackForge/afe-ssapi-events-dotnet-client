@@ -65,6 +65,9 @@ namespace com.attackforge
         // The most events to remember of each type, apart from those that a replay would include
         static int maxHandledEvents = 1000;
 
+        // The client stops reading while this many events wait to be handled, or a long replay could use up the memory
+        static int maxWaitingEvents = 1000;
+
         // Failures of each event since it last succeeded, by its hash, with the last to fail at the end.
         // Counted for each, because events of two types that both fail take turns.
         static readonly OrderedDictionary<string, (string Type, DateTimeOffset Time, int Count)> failures = new OrderedDictionary<string, (string Type, DateTimeOffset Time, int Count)>();
@@ -620,6 +623,8 @@ namespace com.attackforge
             {
                 WebSocketReceiveResult result;
 
+                WaitForEvents(connection, interval.Token);
+
                 try
                 {
                     result = connection.Socket.ReceiveAsync(new ArraySegment<byte>(buffer), interval.Token).GetAwaiter().GetResult();
@@ -653,6 +658,22 @@ namespace com.attackforge
                     message.SetLength(0);
                 }
             }
+        }
+
+        // Returns once few enough events wait to be handled, or the connection has to end. Does not wait before every subscribe
+        // request is answered: no event is handled until then, and an answer can come after the events.
+        // While it waits, the client does not read heartbeats either. If that lasts until the heartbeat timeout, the connection
+        // drops. The replay has the events not read, because the server gives every event a timestamp.
+        private static void WaitForEvents(Connection connection, CancellationToken interval)
+        {
+            while (connection.Subscribed.Task.IsCompleted && connection.Events.Count >= maxWaitingEvents
+                && connection.Socket.State == WebSocketState.Open && !interval.IsCancellationRequested)
+            {
+                connection.IsPaused = true;
+                Thread.Sleep(10);
+            }
+
+            connection.IsPaused = false;
         }
 
         // Rewrites every stored event, so in a large burst not after each one: up to 1% of them can be handled again
