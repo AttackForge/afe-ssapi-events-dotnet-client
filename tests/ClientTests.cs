@@ -252,10 +252,16 @@ namespace com.attackforge.tests
             Assert.Equal(ReplayedFrom(first), ReplayedFrom(second));
         }
 
-        [Fact]
-        public async Task ReplaysFromTheLastEventAfterItsTimestampIsDeleted()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ReplaysFromTheLastEventAfterItsTimestampIsDeleted(bool fromIsSet)
         {
-            environment.Remove("FROM");
+            if (!fromIsSet)
+            {
+                environment.Remove("FROM");
+            }
+
             string stored = Path.Combine(directory, ".replay_timestamp");
 
             StartClient();
