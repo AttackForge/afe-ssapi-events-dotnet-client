@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -479,11 +480,19 @@ namespace com.attackforge
             }
         }
 
+        // Text that was cut off in the middle of an emoji holds half of a surrogate pair, which .NET can neither read nor print.
+        // Matches whole pairs and other escapes too, so that a half is not found within them.
+        private static string ReplaceHalfSurrogatePairs(string json)
+        {
+            return Regex.Replace(json, @"\\u[dD][89abAB]..\\u[dD][c-fC-F]..|(?<half>\\u[dD][89a-fA-F]..)|\\.",
+                match => match.Groups["half"].Success ? "\\ufffd" : match.Value);
+        }
+
         private static void ProcessCompleteMessage(Connection connection, string text)
         {
             try
             {
-                JsonElement message = JsonDocument.Parse(text).RootElement;
+                JsonElement message = JsonDocument.Parse(ReplaceHalfSurrogatePairs(text)).RootElement;
 
                 if (message.ValueKind != JsonValueKind.Object || !message.TryGetProperty("jsonrpc", out JsonElement jsonrpc) || jsonrpc.GetString() != "2.0")
                 {
