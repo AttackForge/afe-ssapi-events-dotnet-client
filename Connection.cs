@@ -29,6 +29,15 @@ namespace com.attackforge
         // True while the client does not read, because too many events wait to be handled
         public volatile bool IsPaused;
 
+        // The last time that the client was paused, on the clock of Environment.TickCount64
+        public long PausedAt
+        {
+            get => Interlocked.Read(ref pausedAt);
+            set => Interlocked.Exchange(ref pausedAt, value);
+        }
+
+        private long pausedAt = -1;
+
         // Written only by the thread that reads the socket
         public long ReceivedBytes
         {

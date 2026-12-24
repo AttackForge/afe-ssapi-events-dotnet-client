@@ -678,6 +678,7 @@ namespace com.attackforge
                 && connection.Socket.State == WebSocketState.Open && !interval.IsCancellationRequested)
             {
                 connection.IsPaused = true;
+                connection.PausedAt = Environment.TickCount64;
                 Thread.Sleep(10);
             }
 
@@ -836,6 +837,7 @@ namespace com.attackforge
 
             while (true)
             {
+                long started = Environment.TickCount64;
                 long received = connection.ReceivedBytes;
 
                 try
@@ -843,7 +845,7 @@ namespace com.attackforge
                     return await answer.WaitAsync(subscribeTimeout, connection.Dropped.Token);
                 }
                 catch (TimeoutException) when (Environment.TickCount64 < deadline && !IsHoldingTooManyEvents(connection)
-                    && (connection.IsPaused || connection.ReceivedBytes - received >= busyBytes))
+                    && (connection.PausedAt >= started || connection.ReceivedBytes - received >= busyBytes))
                 {
                     // While paused, the client does not read an answer either. If that lasts, the heartbeat timeout ends it.
                 }
