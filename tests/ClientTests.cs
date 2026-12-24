@@ -219,6 +219,30 @@ namespace com.attackforge.tests
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
         }
 
+        // The client drops the connection when it reads no heartbeat for 31 seconds
+        [Fact]
+        public async Task AnswersHeartbeatsWhileAnEventIsHandledAndGoesOnWhenItFails()
+        {
+            string release = Path.Combine(directory, "release");
+            UseStartupHook(StartupHook.ReleaseVariable, release);
+
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await client.WaitForOutput("Subscribed to the following events:");
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await SendEvent(connection, new { vulnerability_id = "next" });
+            await client.WaitForOutput("params\n");
+
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
+            Assert.DoesNotContain("Failed to handle event", client.Output);
+
+            File.WriteAllText(release, "");
+            await client.WaitForOutput("Failed to handle event - continuing with the next");
+            await client.WaitForOutput("\"vulnerability_id\": \"next\"");
+        }
+
         [Fact]
         public async Task ReplaysFromTheStoredTimestamp()
         {
@@ -237,7 +261,7 @@ namespace com.attackforge.tests
             (MockConnection connection, _) = await AcceptSubscription();
 
             await SendEvent(connection, new { vulnerability_id = "example" });
-            await client.WaitForOutput("method: vulnerability-created\n");
+            await WaitUntilHandled(connection);
 
             connection.Drop();
             (_, JsonElement subscription) = await AcceptSubscription();
@@ -252,7 +276,7 @@ namespace com.attackforge.tests
             (MockConnection connection, _) = await AcceptSubscription();
 
             await SendUnprintableEvent(connection);
-            await client.WaitForOutput("JSON parse error - ignoring message");
+            await client.WaitForOutput("Failed to handle event");
 
             connection.Drop();
             (_, JsonElement subscription) = await AcceptSubscription();
@@ -270,7 +294,8 @@ namespace com.attackforge.tests
             (MockConnection connection, _) = await AcceptSubscription();
 
             await SendEvent(connection, new { vulnerability_id = "example" });
-            await client.WaitForOutput("Failed to store replay timestamp");
+            await WaitUntilHandled(connection);
+            Assert.Contains("Failed to store replay timestamp", client.Output);
 
             connection.Drop();
             (_, JsonElement subscription) = await AcceptSubscription();
@@ -325,7 +350,7 @@ namespace com.attackforge.tests
             StartClient();
             (MockConnection connection, JsonElement first) = await AcceptSubscription();
             await SendUnprintableEvent(connection, DateTimeOffset.UtcNow.AddMinutes(1).ToString("O", CultureInfo.InvariantCulture));
-            await client.WaitForOutput("JSON parse error - ignoring message");
+            await client.WaitForOutput("Failed to handle event");
             client.Dispose();
 
             StartClient();
@@ -355,7 +380,7 @@ namespace com.attackforge.tests
             File.Delete(stored);
 
             await SendUnprintableEvent(connection);
-            await client.WaitForOutput("JSON parse error - ignoring message");
+            await client.WaitForOutput("Failed to handle event");
             client.Dispose();
 
             StartClient();
@@ -489,8 +514,13 @@ namespace com.attackforge.tests
         // Shortens a time that the client waits, kept in a static field of that name
         private void SetTime(string field, int seconds)
         {
+            UseStartupHook(StartupHook.TimePrefix + field, seconds.ToString());
+        }
+
+        private void UseStartupHook(string name, string value)
+        {
             environment["DOTNET_STARTUP_HOOKS"] = typeof(StartupHook).Assembly.Location;
-            environment[StartupHook.TimePrefix + field] = seconds.ToString();
+            environment[name] = value;
         }
 
         private void StartClient() => client = new ClientProcess(directory, environment);
@@ -525,11 +555,12 @@ namespace com.attackforge.tests
             });
         }
 
-        // The answer shows that the events before it have been handled
+        // The client handles events in order, so the output of one more shows that those before it have been handled.
+        // Without a timestamp, it does not move the replay position.
         private async Task WaitUntilHandled(MockConnection connection)
         {
-            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
-            await Receive(connection);
+            await SendEvent(connection, new { vulnerability_id = "last" }, null);
+            await client.WaitForOutput("\"vulnerability_id\": \"last\"");
         }
 
         // Makes Notification() throw, as it prints the event: half of a surrogate pair cannot be printed

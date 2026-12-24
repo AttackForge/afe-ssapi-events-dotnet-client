@@ -26,7 +26,8 @@ run that code too. The client gets only the environment variables the tests set,
 shell. The event tests rely on `Notification()` printing the event.
 
 `tests/StartupHook.cs` runs inside the client, before its `Main()`, in the tests that ask for it. It
-shortens the times that the client waits, by setting static fields of `Program` by name.
+shortens the times that the client waits, by setting static fields of `Program` by name, and makes
+`Notification()` slow to fail on one event.
 
 Two tests wait for the 31 second heartbeat timeout, so the whole suite takes about 85 seconds. Leave
 them out with `-method- "*GoesSilent*" -method- "*DuringAnOutage*"`.
@@ -52,8 +53,9 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. It
   exits with code 1 if the request fails or gets no response within 5 seconds. If the connection
   drops first, it reconnects and subscribes again.
-- **Events:** messages with a `method` and no `id` are events, and go to
-  `Notification(method, parameters)`.
+- **Events:** messages with a `method` and no `id` are events. They are handled one at a time, in the
+  order they arrive, on a thread of their own, which passes them to `Notification(method, parameters)`.
+  If it throws, the error is printed and the next event is handled.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
 - **Reconnect:** a dropped connection is replaced at once, or after 1 second if its subscription was
@@ -78,8 +80,8 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
 
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `Notification()`. The README tells
   customers to look for them.
-- `Notification()` runs on the thread that reads the socket. Slow work in it blocks heartbeat
-  replies. An exception it throws is caught and reported as `JSON parse error - ignoring message`.
+- `Notification()` does not run on the thread that reads the socket, so that heartbeats are answered
+  while it works. Events received in the meantime wait in memory, without a limit.
 - `SsApiEventParams` has properties for `timestamp`, `user` and `data`. Any other field of an event is
   kept in `OtherFields`.
 - `ClientWebSocket` allows only one send at a time. Sending from integration code needs a lock shared
