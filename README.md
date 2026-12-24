@@ -105,6 +105,7 @@ Your code will replace the following section within this file:
   * If your code throws an exception, the client reconnects and receives that event again. Later events wait
   until it succeeds. The client waits 1 second before it reconnects, and twice as long after each further
   failure of that event, up to 1 minute. To skip an event that cannot be handled, catch the exception.
+  An event without a valid timestamp cannot be received again, so the client logs its failure and goes on.
   * After a reconnect or restart, the missed events of one type arrive before those of another, so an update
   can arrive before the event that created the record. Throw an exception for such an update: from its second
   failure on, the client asks for the events of another type first each time it reconnects, until the update

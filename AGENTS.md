@@ -71,7 +71,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   doubles with each further failure of the same event, up to 1 minute. An event that does not fit
   `SsApiEventParams` is logged and skipped instead, because it would fail in the same way each time. Half of a
   surrogate pair, left where text was cut off in the middle of an emoji, is replaced with `U+FFFD` for the same
-  reason: any code that reads or prints that text would throw.
+  reason: any code that reads or prints that text would throw. The server does not replay an event without a
+  valid timestamp, so one that waits behind a failed event is still handled, and one that fails is skipped.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
 - **Reconnect:** a dropped connection is replaced after 1 second. The wait doubles, up to 1 minute, with each
