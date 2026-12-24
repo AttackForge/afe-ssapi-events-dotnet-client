@@ -51,6 +51,7 @@ namespace com.attackforge.tests
                 while (true)
                 {
                     TcpClient tcp = await listener.AcceptTcpClientAsync();
+                    tcp.NoDelay = true;
 
                     lock (opened)
                     {
