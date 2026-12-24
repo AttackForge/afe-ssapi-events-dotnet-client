@@ -162,6 +162,22 @@ namespace com.attackforge.tests
             await client.WaitForOutput("\"vulnerability_title\": \"" + title + "\"");
         }
 
+        // The client reads 1024 bytes at a time, which splits characters of 3 bytes
+        [Fact]
+        public async Task KeepsCharactersThatAreSplitAcrossReads()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            string title = new string('\u20ac', 1500);
+            await connection.SendText(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
+                "{\"timestamp\":\"" + EventTimestamp + "\",\"data\":{\"vulnerability_title\":\"" + title + "\"}}}");
+
+            // Notification() prints JSON, in which these characters are escaped
+            await client.WaitForOutput("\"vulnerability_title\": " + JsonSerializer.Serialize(title));
+        }
+
         [Fact]
         public async Task ContinuesAfterAMessageThatIsNotJson()
         {

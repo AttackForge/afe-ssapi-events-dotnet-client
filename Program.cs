@@ -295,7 +295,7 @@ namespace com.attackforge
             bool run = true;
 
             byte[] buffer = new byte[1024];
-            StringBuilder builder = new StringBuilder();
+            MemoryStream message = new MemoryStream();
 
             while (run)
             {
@@ -306,16 +306,17 @@ namespace com.attackforge
 
                     WebSocketReceiveResult result = task.Result;
 
-                    builder.Append(new UTF8Encoding().GetString(buffer, 0, result.Count));
+                    message.Write(buffer, 0, result.Count);
 
                     if (result.EndOfMessage)
                     {
-                        if (builder.Length > 0)
+                        if (message.Length > 0)
                         { 
-                            ProcessCompleteMessage(builder.ToString());
+                            // Decoded as a whole, because a read can end part way through a character
+                            ProcessCompleteMessage(new UTF8Encoding().GetString(message.ToArray()));
 			            }
 
-                        builder.Clear();
+                        message.SetLength(0);
                     }
 
                 }
