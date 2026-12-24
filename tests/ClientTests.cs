@@ -218,6 +218,24 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        // Events sent before the first one is handled would otherwise be lost
+        [Fact]
+        public async Task ReplaysFromTheFirstStartWhenNoEventWasHandled()
+        {
+            environment.Remove("FROM");
+
+            StartClient();
+            (_, JsonElement first) = await AcceptSubscription();
+            await client.WaitForOutput("Subscribed to the following events:");
+            client.Dispose();
+
+            StartClient();
+            (_, JsonElement second) = await AcceptSubscription();
+
+            Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", ReplayedFrom(first));
+            Assert.Equal(ReplayedFrom(first), ReplayedFrom(second));
+        }
+
         [Fact]
         public async Task KeepsRunningWhenTheConnectionDropsWhileSubscribing()
         {
