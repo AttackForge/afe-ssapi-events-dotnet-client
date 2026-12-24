@@ -14,6 +14,10 @@ namespace com.attackforge
         static ClientWebSocket webSocket = null;
         static Dictionary<string, TaskCompletionSource<JsonRpcResponse>> pendingRequests;
         static System.Timers.Timer heartbeatTimer;
+
+        // The connection that heartbeatTimer watches. A timeout can still run after webSocket has been replaced.
+        static ClientWebSocket watchedSocket = null;
+
         static volatile bool subscribed;
 
         // Of the last event handled since the client started. Used when it reconnects, as the file may not be writable.
@@ -48,7 +52,7 @@ namespace com.attackforge
             heartbeatTimer.Elapsed += (source, e) =>
             {
                 Console.WriteLine("No heartbeat received - dropping the connection");
-                TerminateWebSocket(webSocket);
+                TerminateWebSocket(watchedSocket);
             };
 
             Connect();
@@ -121,6 +125,7 @@ namespace com.attackforge
         private static void Heartbeat()
         {
             heartbeatTimer.Stop();
+            watchedSocket = webSocket;
             heartbeatTimer.Start();
         }
 
