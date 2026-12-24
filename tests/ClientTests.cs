@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace com.attackforge.tests
+{
+    // The client always connects using TLS, so create a throwaway certificate for it to trust
+    public sealed class CertificateFixture : IDisposable
+    {
+        public X509Certificate2 Certificate { get; }
+
+        public string PemPath { get; } = Path.GetTempFileName();
+
+        public CertificateFixture()
+        {
+            using RSA key = RSA.Create(2048);
+            CertificateRequest request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            SubjectAlternativeNameBuilder names = new SubjectAlternativeNameBuilder();
+            names.AddDnsName("localhost");
+            request.CertificateExtensions.Add(names.Build());
+
+            Certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1));
+            File.WriteAllText(PemPath, new string(PemEncoding.Write("CERTIFICATE", Certificate.RawData)));
+        }
+
+        public void Dispose()
+        {
+            Certificate.Dispose();
+            File.Delete(PemPath);
+        }
+    }
+
+    // Runs the client as a child process against a local mock of the Events API.
+    // The made-up events reach Notification(), so any integration code there runs on them.
+    public sealed class ClientTests : IClassFixture<CertificateFixture>, IDisposable
+    {
+        private const string ApiKey = "test-key";
+        private const string From = "2026-01-01T00:00:00.000Z";
+        private const string EventTimestamp = "2026-01-02T03:04:05.678Z";
+
+        private readonly string directory = Path.Combine(Path.GetTempPath(), "ssapi-events-" + Guid.NewGuid());
+        private readonly MockServer server;
+        private readonly Dictionary<string, string> environment;
+        private ClientProcess client;
+
+        public ClientTests(CertificateFixture fixture)
+        {
+            // The client stores .replay_timestamp in its working directory
+            Directory.CreateDirectory(directory);
+            server = new MockServer(fixture.Certificate);
+
+            environment = new Dictionary<string, string>
+            {
+                ["SSL_CERT_FILE"] = fixture.PemPath,
+                ["HOSTNAME"] = "localhost",
+                ["PORT"] = server.Port.ToString(),
+                ["EVENTS"] = "vulnerability-created, vulnerability-updated",
+                ["X_SSAPI_KEY"] = ApiKey,
+                ["FROM"] = From
+            };
+        }
+
+        // The client goes first: it writes to the directory and reconnects while it runs
+        public void Dispose()
+        {
+            client?.Dispose();
+            server.Dispose();
+            Directory.Delete(directory, true);
+        }
+
+        [Theory]
+        [InlineData("HOSTNAME")]
+        [InlineData("EVENTS")]
+        [InlineData("X_SSAPI_KEY")]
+        public async Task ExitsWhenARequiredVariableIsMissing(string name)
+        {
+            environment.Remove(name);
+            StartClient();
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("Environment variable " + name + " is undefined", client.Output);
+        }
+
+        [Fact]
+        public async Task SendsTheApiKeyAndSubscribesToTheEvents()
+        {
+            StartClient();
+            (MockConnection connection, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal("/api/ss/events", connection.Path);
+            Assert.Equal(ApiKey, connection.Headers["X-SSAPI-KEY"]);
+
+            Assert.Equal("2.0", subscription.GetProperty("jsonrpc").GetString());
+            Assert.Equal("subscribe", subscription.GetProperty("method").GetString());
+            Assert.Equal(
+                new[] { "vulnerability-created", "vulnerability-updated" },
+                subscription.GetProperty("params").GetProperty("events").EnumerateArray().Select(name => name.GetString()));
+            Assert.Equal(From, ReplayedFrom(subscription));
+
+            await client.WaitForOutput("Subscribed to the following events:");
+        }
+
+        [Fact]
+        public async Task ExitsWhenTheSubscriptionIsRefused()
+        {
+            StartClient();
+            MockConnection connection = await NextConnection();
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+
+            await connection.Send(new { jsonrpc = "2.0", id, error = new { code = -32000, message = "refused" } });
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("Subscription request " + id + " failed", client.Output);
+        }
+
+        [Fact]
+        public async Task ExitsWhenTheSubscriptionIsNotAnswered()
+        {
+            StartClient();
+            string id = (await Receive(await NextConnection())).GetProperty("id").GetString();
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("Subscription request " + id + " timed out", client.Output);
+        }
+
+        [Fact]
+        public async Task AnswersAHeartbeat()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            JsonElement reply = await Receive(connection);
+
+            Assert.Equal("2.0", reply.GetProperty("jsonrpc").GetString());
+            Assert.Equal("heartbeat-1", reply.GetProperty("id").GetString());
+            Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{0,3}[+-]\d\d:\d\d$", reply.GetProperty("result").GetString());
+        }
+
+        // Relies on Notification() printing the event
+        [Fact]
+        public async Task DeliversAnEventToNotification()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            // Longer than the 1024 bytes that the client reads at a time
+            string title = new string('x', 3000);
+            await SendEvent(connection, new { vulnerability_id = "example", vulnerability_title = title });
+
+            await client.WaitForOutput("method: vulnerability-created\n");
+            await client.WaitForOutput("\"timestamp\": \"" + EventTimestamp + "\"");
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+            await client.WaitForOutput("\"vulnerability_title\": \"" + title + "\"");
+        }
+
+        [Fact]
+        public async Task ContinuesAfterAMessageThatIsNotJson()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await connection.SendText("not json");
+            await client.WaitForOutput("JSON parse error - ignoring message");
+
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
+        }
+
+        [Fact]
+        public async Task ReplaysFromTheStoredTimestamp()
+        {
+            File.WriteAllText(Path.Combine(directory, ".replay_timestamp"), EventTimestamp);
+
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+        }
+
+        [Fact]
+        public async Task ReconnectsAndReplaysFromTheLastEvent()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await client.WaitForOutput("method: vulnerability-created\n");
+
+            connection.Drop();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+        }
+
+        private void StartClient() => client = new ClientProcess(directory, environment);
+
+        private Task<MockConnection> NextConnection() => client.WaitFor("a connection", server.NextConnection);
+
+        private Task<JsonElement> Receive(MockConnection connection) => client.WaitFor("a message", connection.Receive);
+
+        // Waits for the client to connect and subscribe, and confirms the subscription
+        private async Task<(MockConnection, JsonElement)> AcceptSubscription()
+        {
+            MockConnection connection = await NextConnection();
+            JsonElement subscription = await Receive(connection);
+
+            await connection.Send(new
+            {
+                jsonrpc = "2.0",
+                id = subscription.GetProperty("id").GetString(),
+                result = subscription.GetProperty("params").GetProperty("events")
+            });
+
+            return (connection, subscription);
+        }
+
+        private static Task SendEvent(MockConnection connection, object data)
+        {
+            return connection.Send(new
+            {
+                jsonrpc = "2.0",
+                method = "vulnerability-created",
+                @params = new { timestamp = EventTimestamp, data }
+            });
+        }
+
+        private static string ReplayedFrom(JsonElement subscription)
+        {
+            return subscription.GetProperty("params").GetProperty("from").GetString();
+        }
+    }
+}
