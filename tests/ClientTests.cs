@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -354,6 +356,19 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        [Fact]
+        public async Task ConnectsAgainWhenTheHandshakeIsNotAnswered()
+        {
+            using TcpListener silent = new TcpListener(IPAddress.Loopback, 0);
+            silent.Start();
+            environment["PORT"] = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
+            SetTime("connectTimeout", 1);
+
+            StartClient();
+            using TcpClient first = await client.WaitFor("a connection", cancel => silent.AcceptTcpClientAsync(cancel).AsTask());
+            using TcpClient second = await client.WaitFor("a second connection", cancel => silent.AcceptTcpClientAsync(cancel).AsTask());
+        }
+
         // Uses a small stack, so that it runs out soon if each reconnect adds to it
         [Fact]
         public async Task KeepsRunningAfterManyReconnects()
@@ -429,6 +444,13 @@ namespace com.attackforge.tests
 
             Assert.Contains("failed", client.Output);
             Assert.DoesNotContain("No heartbeat received", client.Output);
+        }
+
+        // Shortens a time that the client waits, kept in a static field of that name
+        private void SetTime(string field, int seconds)
+        {
+            environment["DOTNET_STARTUP_HOOKS"] = typeof(StartupHook).Assembly.Location;
+            environment[StartupHook.TimePrefix + field] = seconds.ToString();
         }
 
         private void StartClient() => client = new ClientProcess(directory, environment);
