@@ -617,6 +617,25 @@ namespace com.attackforge.tests
             Assert.All(Enumerable.Range(0, 6), second => Assert.Equal(1, TimesHandled("event-" + second)));
         }
 
+        // Only the last event is later than the position. The one before it is handled again, which shows that it is forgotten.
+        [Fact]
+        public async Task ForgetsTheOldestEventsThatAReplayLeavesOut()
+        {
+            SetField("maxHandledEvents", 1);
+            StartClient();
+
+            for (int i = 0; i < 2; i++)
+            {
+                (MockConnection connection, _) = await AcceptSubscription();
+                await SendWaitingEvents(connection);
+                await WaitUntilHandled(connection);
+                connection.Drop();
+            }
+
+            Assert.Equal(2, TimesHandled("waiting-1"));
+            Assert.Equal(1, TimesHandled("waiting-2"));
+        }
+
         // Storing rewrites every event that a replay includes, so after each one the work would grow with the square of their number
         [Fact]
         public async Task DoesNotStoreEveryEventOfALargeBurst()
