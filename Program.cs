@@ -26,6 +26,9 @@ namespace com.attackforge
         // this many bytes arrived in that time. Heartbeats alone stay below it, so a request that is never answered is noticed.
         const int busyBytes = 1024;
 
+        // The longest it waits in all, because events that keep arriving can also hide that a request is never answered
+        static TimeSpan maxSubscribeWait = TimeSpan.FromMinutes(10);
+
         // How long the client goes without any data before it connects again. The server sends a heartbeat every 30 seconds.
         static TimeSpan heartbeatTimeout = TimeSpan.FromSeconds(31);
 
@@ -829,6 +832,8 @@ namespace com.attackforge
         // Throws a TimeoutException when no answer arrives in time, although the client reads and few events arrive
         private static async Task<JsonRpcResponse> WaitForAnswer(Connection connection, Task<JsonRpcResponse> answer)
         {
+            long deadline = Environment.TickCount64 + (long)maxSubscribeWait.TotalMilliseconds;
+
             while (true)
             {
                 long received = connection.ReceivedBytes;
@@ -837,11 +842,18 @@ namespace com.attackforge
                 {
                     return await answer.WaitAsync(subscribeTimeout, connection.Dropped.Token);
                 }
-                catch (TimeoutException) when (connection.IsPaused || connection.ReceivedBytes - received >= busyBytes)
+                catch (TimeoutException) when (Environment.TickCount64 < deadline && !IsHoldingTooManyEvents(connection)
+                    && (connection.IsPaused || connection.ReceivedBytes - received >= busyBytes))
                 {
                     // While paused, the client does not read an answer either. If that lasts, the heartbeat timeout ends it.
                 }
             }
+        }
+
+        // Until every request is answered, no event is handled, and the client reads on however many of them wait
+        private static bool IsHoldingTooManyEvents(Connection connection)
+        {
+            return !connection.Subscribed.Task.IsCompleted && connection.Events.Count >= maxWaitingEvents;
         }
 
         private static bool IsTemporary(JsonElement error)
