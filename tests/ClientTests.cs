@@ -285,6 +285,30 @@ namespace com.attackforge.tests
             Assert.DoesNotContain("timed out", client.Output);
         }
 
+        [Fact]
+        public async Task WaitsLongerForAnAnswerWhenItWasNotReadingForPartOfTheTime()
+        {
+            string release = HoldEvents();
+            SetField("subscribeTimeout", 3);
+            SetField("maxWaitingEvents", 1);
+            StartClient();
+            MockConnection connection = await NextConnection();
+            await Refuse(connection, (await Receive(connection)).GetProperty("id").GetString(), -32001);
+            JsonElement again = await Receive(connection);
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await SendWaitingEvents(connection);
+            await Task.Delay(1500, TestContext.Current.CancellationToken);
+            File.WriteAllText(release, "");
+            await client.WaitForOutput("\"vulnerability_id\": \"waiting-2\"");
+
+            // The first timeout ends in the meantime, when the client is reading again
+            await Task.Delay(2500, TestContext.Current.CancellationToken);
+            await connection.Send(new { jsonrpc = "2.0", id = again.GetProperty("id").GetString(), result = EventTypes(again) });
+            await client.WaitForOutput("Subscribed to the following events:");
+            Assert.DoesNotContain("timed out", client.Output);
+        }
+
         // No event is handled until every request is answered, so the events would pile up
         [Theory]
         [InlineData("maxSubscribeWait", 3)]
