@@ -149,9 +149,11 @@ namespace com.attackforge.tests
             Assert.Contains("Subscription request " + id + " failed", client.Output);
         }
 
-        // The exit would cut Notification() short
-        [Fact]
-        public async Task HandlesNoEventWhenItExitsBecauseOneOfTheRequestsIsWrong()
+        // An exit in the meantime would cut Notification() short
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ExitsAfterTheReceivedEventsWhenOneOfTheRequestsIsWrong(bool refusedForNowFirst)
         {
             Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
             string release = HoldEvents();
@@ -159,17 +161,23 @@ namespace com.attackforge.tests
             MockConnection connection = await NextConnection();
             await ConfirmSubscription(connection);
             string id = (await Receive(connection)).GetProperty("id").GetString();
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
 
-            await SendEvent(connection, new { vulnerability_id = "example" });
+            if (refusedForNowFirst)
+            {
+                await Refuse(connection, id, -32001);
+                await client.WaitForOutput("params\n");
+                id = (await Receive(connection)).GetProperty("id").GetString();
+            }
 
-            // The client prints the error before it exits, which this message holds up
-            await Refuse(connection, id, -32602, StartupHook.SlowEvent);
-            await client.WaitForOutput("Subscription request " + id + " failed");
-            await Task.Delay(1000, TestContext.Current.CancellationToken);
+            await Refuse(connection, id, -32602);
+            await client.WaitForOutput("The request is wrong");
+            await Task.Delay(500, TestContext.Current.CancellationToken);
             File.WriteAllText(release, "");
 
             Assert.Equal(1, await client.WaitForExit());
-            Assert.DoesNotContain("method: vulnerability-created", client.Output);
+            Assert.Equal(1, TimesHandled(StartupHook.SlowEvent));
+            Assert.Contains(ReplayTimestamp + " vulnerability-created", File.ReadAllText(StoredPath));
         }
 
         // The connection stays open, so nothing else would show that there is no subscription
@@ -1337,9 +1345,9 @@ namespace com.attackforge.tests
             return (connection, subscriptions);
         }
 
-        private static Task Refuse(MockConnection connection, string id, int code, string message = "refused")
+        private static Task Refuse(MockConnection connection, string id, int code)
         {
-            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message } });
+            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message = "refused" } });
         }
 
         private async Task<JsonElement> ConfirmSubscription(MockConnection connection)

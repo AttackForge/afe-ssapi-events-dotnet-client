@@ -23,6 +23,9 @@ namespace com.attackforge
 
         public CancellationTokenSource Dropped { get; } = new CancellationTokenSource();
 
+        // Set before the connection is dropped. The client then exits, but only once it has handled the events it received.
+        public bool RequestIsWrong { get; set; }
+
         // Drops the connection when no heartbeat arrives in time
         public Timer HeartbeatTimer { get; }
 
