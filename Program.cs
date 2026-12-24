@@ -21,6 +21,7 @@ namespace com.attackforge
         static volatile bool subscribed;
 
         // Of the last event handled since the client started. Used when it reconnects, as the file may not be writable.
+        // Not checked: the server always sends a full ISO 8601 timestamp, and accepts it back as from.
         static string handledTimestamp = null;
 
         // 24 characters, the length that is stored
