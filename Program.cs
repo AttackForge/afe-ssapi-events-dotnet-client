@@ -202,10 +202,17 @@ namespace com.attackforge
                         {
                             SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
 
-                            // So that a client that stops while handling its first event does not skip it when restarted
-                            if (Environment.GetEnvironmentVariable("FROM") == null && !File.Exists(".replay_timestamp"))
+                            // With no timestamp stored, a client that stops while handling this event would not start again from here
+                            if (!File.Exists(".replay_timestamp"))
                             {
-                                StoreReplayTimestamp(handledTimestamp ?? startTimestamp);
+                                if (handledTimestamp != null)
+                                {
+                                    StoreReplayTimestamp(handledTimestamp);
+                                }
+                                else if (Environment.GetEnvironmentVariable("FROM") == null)
+                                {
+                                    StoreReplayTimestamp(startTimestamp);
+                                }
                             }
 
                             Notification(method.GetString(), payload);
