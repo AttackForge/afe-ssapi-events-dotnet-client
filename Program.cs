@@ -46,8 +46,12 @@ namespace com.attackforge
         // Read from .replay_timestamp only once, as the file may not be writable.
         static readonly Dictionary<string, Replay> replays = new Dictionary<string, Replay>();
 
-        // Whether .replay_timestamp holds what replays does
+        // Whether .replay_timestamp holds what replays does, apart from the unstored events
         static bool replaysStored = false;
+
+        // Events handled since .replay_timestamp was last written, and how many handled events it held then
+        static int unstoredEvents = 0;
+        static int storedEvents = 0;
 
         // How long before the latest event a replay starts, because one with an earlier timestamp can be published after it
         static readonly TimeSpan replayOverlap = TimeSpan.FromMinutes(10);
@@ -303,6 +307,18 @@ namespace com.attackforge
                 {
                     RememberEvent(replay, position, hash, time.Value);
                 }
+
+                // Rewrites every stored event, so in a large burst not after each one: up to 1% of them can be handled again
+                // if the client stops before the next time
+                if (unstoredEvents > storedEvents / 100 || (unstoredEvents > 0 && connection.Events.Count == 0))
+                {
+                    StoreReplays();
+                }
+            }
+
+            if (unstoredEvents > 0)
+            {
+                StoreReplays();
             }
         }
 
@@ -349,7 +365,7 @@ namespace com.attackforge
                 replay.HandledEvents.Remove(old);
             }
 
-            StoreReplays();
+            unstoredEvents++;
         }
 
         // Returns how many times the event has failed
@@ -586,12 +602,14 @@ namespace com.attackforge
             IEnumerable<string> positions = replays.Select(replay => FormatTimestamp(replay.Value.From) + " " + replay.Key);
 
             // A replay includes the events handled after the position, so a restarted client has to skip them
-            IEnumerable<string> handledEvents = replays.SelectMany(replay => replay.Value.HandledEvents
+            string[] handledEvents = replays.SelectMany(replay => replay.Value.HandledEvents
                 .Where(handled => handled.Value > replay.Value.From)
-                .Select(handled => FormatTimestamp(handled.Value) + " " + handled.Key + " " + replay.Key));
+                .Select(handled => FormatTimestamp(handled.Value) + " " + handled.Key + " " + replay.Key)).ToArray();
 
             byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", positions.Concat(handledEvents)));
             replaysStored = false;
+            unstoredEvents = 0;
+            storedEvents = handledEvents.Length;
 
             try
             {
