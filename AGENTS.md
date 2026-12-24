@@ -72,7 +72,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   handled the events it received, because they decide where the replay starts.
 - **Waiting events:** while 1000 events wait for `Notification()`, the client reads nothing more, heartbeats
   included, so that a long replay does not use up the memory. If it takes none of them for as long as the
-  heartbeat timeout, the connection drops, and the replay after the reconnect has the events that were not read. The limit does not
+  heartbeat timeout, the connection drops, and the replay after the reconnect has the events that were not
+  read. As after any lost connection, that leaves out one published over ten minutes late. The limit does not
   apply before every request is answered: no event is handled until then, and an answer can come after events.
 - **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
   after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
