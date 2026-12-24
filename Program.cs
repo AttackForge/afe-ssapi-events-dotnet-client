@@ -529,8 +529,14 @@ namespace com.attackforge
                 }
                 else if ((resultExists || errorExists) && idExists)
                 {
-                    if (connection.PendingRequests.TryRemove(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
+                    if (connection.PendingRequests.TryGetValue(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
                     {
+                        // After any other error the client exits. The request stays pending, so that no event starts before then.
+                        if (!errorExists || IsTemporary(error))
+                        {
+                            connection.PendingRequests.TryRemove(id.GetString(), out _);
+                        }
+
                         request.SetResult(new JsonRpcResponse
                         {
                             Id = id.GetString(),
@@ -538,7 +544,7 @@ namespace com.attackforge
                             Error = errorExists ? error : null
                         });
 
-                        // A refusal counts as an answer, so that the events of other types do not wait for this one
+                        // A temporary refusal counts as an answer, so that the events of other types do not wait for this one
                         if (connection.PendingRequests.IsEmpty)
                         {
                             connection.Subscribed.TrySetResult(true);
