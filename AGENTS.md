@@ -25,6 +25,9 @@ The tests send made-up events to the real `Notification()`, so in a copy with in
 run that code too. The client gets only the environment variables the tests set, not those of the
 shell. The event tests rely on `Notification()` printing the event.
 
+`tests/StartupHook.cs` runs inside the client, before its `Main()`, in the tests that ask for it. It
+shortens the times that the client waits, by setting static fields of `Program` by name.
+
 Two tests wait for the 31 second heartbeat timeout, so the whole suite takes about 85 seconds. Leave
 them out with `-method- "*GoesSilent*" -method- "*DuringAnOutage*"`.
 
@@ -53,7 +56,8 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
 - **Reconnect:** a dropped connection is replaced at once, or after 1 second if its subscription was
-  not confirmed. A failed attempt is repeated after 1 second.
+  not confirmed. A failed attempt is repeated after 1 second. An attempt that takes over 30 seconds,
+  TLS and WebSocket handshakes included, has failed.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only the first 24 characters are kept, the
   length of `2024-01-01T00:00:00.000Z`. It is stored after `Notification()` returns, so an event

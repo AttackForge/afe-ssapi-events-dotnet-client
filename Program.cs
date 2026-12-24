@@ -21,6 +21,9 @@ namespace com.attackforge
 
         static volatile bool subscribed;
 
+        // Covers the TLS and WebSocket handshakes too, which a server or proxy may never complete
+        static TimeSpan connectTimeout = TimeSpan.FromSeconds(30);
+
         // Of the last event handled since the client started. Used when it reconnects, as the file may not be writable.
         // Not checked: the server always sends a full ISO 8601 timestamp, and accepts it back as from.
         static string handledTimestamp = null;
@@ -108,7 +111,7 @@ namespace com.attackforge
 
             try
             {
-                webSocket.ConnectAsync(uri, new CancellationTokenSource().Token).Wait();
+                webSocket.ConnectAsync(uri, new CancellationTokenSource(connectTimeout).Token).Wait();
 
                 Console.WriteLine("success");
 
