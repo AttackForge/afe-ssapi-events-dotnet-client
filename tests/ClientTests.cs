@@ -622,6 +622,44 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom((await AcceptSubscription()).Item2));
         }
 
+        // The server does not replay it, so it cannot wait for the failed event to succeed
+        [Fact]
+        public async Task HandlesAnEventWithoutAValidTimestampThatWaitsBehindAFailedOne()
+        {
+            environment["EVENTS"] = "vulnerability-created";
+            HoldEvents();
+            StartClient();
+            MockConnection connection = await NextConnection();
+
+            for (int failure = 1; failure <= 2; failure++)
+            {
+                // Handled only once the subscription is confirmed, so both are waiting by then
+                await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent });
+                await SendEvent(connection, new { vulnerability_id = "example-" + failure }, null);
+                await ConfirmSubscription(connection);
+                Stopwatch elapsed = Stopwatch.StartNew();
+                await client.WaitForOutput("\"vulnerability_id\": \"example-" + failure + "\"");
+
+                // Its success does not shorten the wait of the failed one
+                connection = await NextConnection();
+                AssertWaited(failure, elapsed);
+            }
+        }
+
+        [Fact]
+        public async Task SkipsAnEventWithoutAValidTimestampThatNotificationFailedToHandle()
+        {
+            HoldEvents();
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent }, null);
+            await SendEvent(connection, new { vulnerability_id = "example" });
+
+            await client.WaitForOutput("Failed to handle event - skipping it");
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+            await WaitForHeartbeatAnswer(connection);
+        }
+
         [Fact]
         public async Task RemembersEveryEventThatAReplayIncludes()
         {

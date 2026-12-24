@@ -62,7 +62,7 @@ namespace com.attackforge
 
         // Failures of each event since it last succeeded, by its hash, with the last to fail at the end.
         // Counted for each, because events of two types that both fail take turns.
-        static readonly OrderedDictionary<string, (string Type, DateTimeOffset? Time, int Count)> failures = new OrderedDictionary<string, (string Type, DateTimeOffset? Time, int Count)>();
+        static readonly OrderedDictionary<string, (string Type, DateTimeOffset Time, int Count)> failures = new OrderedDictionary<string, (string Type, DateTimeOffset Time, int Count)>();
 
 
         static void Notification(String method, SsApiEventParams parameters)
@@ -276,8 +276,8 @@ namespace com.attackforge
                     StoreReplays();
                 }
 
-                // The replay includes this event, and those after it, once more
-                if (failed)
+                // The replay includes this event, and those after it, once more. One without a valid timestamp is not replayed.
+                if (failed && time != null)
                 {
                     continue;
                 }
@@ -288,11 +288,20 @@ namespace com.attackforge
                     try
                     {
                         Notification(method, eventParameters);
-                        ClearFailures(method, time);
+
+                        if (time != null)
+                        {
+                            ClearFailures(method, time.Value);
+                        }
+                    }
+                    catch (Exception e) when (time == null)
+                    {
+                        Console.WriteLine("Failed to handle event - skipping it, because it has no valid timestamp to replay it from");
+                        Console.WriteLine(e);
                     }
                     catch (Exception e)
                     {
-                        TimeSpan delay = RetryDelay(CountFailure(method, time, hash));
+                        TimeSpan delay = RetryDelay(CountFailure(method, time.Value, hash));
                         Console.WriteLine("Failed to handle event - reconnecting in {0} s to replay it", delay.TotalSeconds);
                         Console.WriteLine(e);
 
@@ -372,7 +381,7 @@ namespace com.attackforge
         }
 
         // Returns how many times the event has failed
-        private static int CountFailure(string type, DateTimeOffset? time, string hash)
+        private static int CountFailure(string type, DateTimeOffset time, string hash)
         {
             int count = failures.TryGetValue(hash, out var failure) ? failure.Count + 1 : 1;
 
@@ -384,9 +393,9 @@ namespace com.attackforge
 
         // Also of earlier events of the type. They came before this one in the replay, so they no longer fail, but can have
         // another hash than when they did.
-        private static void ClearFailures(string type, DateTimeOffset? time)
+        private static void ClearFailures(string type, DateTimeOffset time)
         {
-            foreach (string hash in failures.Where(failure => failure.Value.Type == type && !(failure.Value.Time > time)).Select(failure => failure.Key).ToList())
+            foreach (string hash in failures.Where(failure => failure.Value.Type == type && failure.Value.Time <= time).Select(failure => failure.Key).ToList())
             {
                 failures.Remove(hash);
             }
