@@ -149,6 +149,29 @@ namespace com.attackforge.tests
             Assert.Contains("Subscription request " + id + " failed", client.Output);
         }
 
+        // The exit would cut Notification() short
+        [Fact]
+        public async Task HandlesNoEventWhenItExitsBecauseOneOfTheRequestsIsWrong()
+        {
+            Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            string release = HoldEvents();
+            StartClient();
+            MockConnection connection = await NextConnection();
+            await ConfirmSubscription(connection);
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+
+            await SendEvent(connection, new { vulnerability_id = "example" });
+
+            // The client prints the error before it exits, which this message holds up
+            await Refuse(connection, id, -32602, StartupHook.SlowEvent);
+            await client.WaitForOutput("Subscription request " + id + " failed");
+            await Task.Delay(1000, TestContext.Current.CancellationToken);
+            File.WriteAllText(release, "");
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.DoesNotContain("method: vulnerability-created", client.Output);
+        }
+
         // The connection stays open, so nothing else would show that there is no subscription
         [Fact]
         public async Task SubscribesAgainOnTheSameConnectionWhenRefusedWaitingLongerEachTime()
@@ -1314,9 +1337,9 @@ namespace com.attackforge.tests
             return (connection, subscriptions);
         }
 
-        private static Task Refuse(MockConnection connection, string id, int code)
+        private static Task Refuse(MockConnection connection, string id, int code, string message = "refused")
         {
-            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message = "refused" } });
+            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message } });
         }
 
         private async Task<JsonElement> ConfirmSubscription(MockConnection connection)

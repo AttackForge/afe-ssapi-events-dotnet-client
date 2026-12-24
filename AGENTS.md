@@ -64,8 +64,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   One failure can be temporary, and does not change the order.
 - **Events:** messages with a `method` and no `id` are events. Each connection has a thread that passes them
   to `Notification(method, parameters)`, one at a time and in the order they arrive. It starts once every
-  request is answered, and a refusal counts as an answer. The client reconnects only when this thread has
-  handled the events it received, because they decide where the replay starts.
+  request is answered, and a temporary refusal counts as an answer. The client reconnects only when this thread
+  has handled the events it received, because they decide where the replay starts.
 - **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
   after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
   doubles with each further failure of the same event, up to 1 minute. An event that does not fit
