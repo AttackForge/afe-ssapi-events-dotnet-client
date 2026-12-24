@@ -26,11 +26,12 @@ run that code too. The client gets only the environment variables the tests set,
 shell. The event tests rely on `Notification()` printing the event.
 
 `tests/StartupHook.cs` runs inside the client, before its `Main()`, in the tests that ask for it. It
-shortens the times that the client waits, by setting static fields of `Program` by name, and makes
-`Notification()` slow to fail on one event.
+sets static fields of `Program` by name, to shorten the times that the client waits, and makes
+`Notification()` wait or fail on the events that a test marks. Fields that a test sets cannot be
+`readonly`. One test limits the file size of the client with `prlimit`, from util-linux.
 
-Two tests wait for the 31 second heartbeat timeout, so the whole suite takes about 85 seconds. Leave
-them out with `-method- "*GoesSilent*" -method- "*DuringAnOutage*"`.
+The whole suite takes about two minutes, most of it spent waiting for the client to reconnect. Each test
+has its own server and directory, so several runs with different `-method` filters can go side by side.
 
 ## Configuration
 
@@ -42,52 +43,71 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used for each event type without a valid timestamp in `.replay_timestamp`. |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Without a time zone it is UTC. Used as the client starts, for each event type without a valid position in `.replay_timestamp`. |
 
 ## How it works
 
-The logic is in `Program.cs`; the other files at the root are the message types and `Replay.cs`, the
-replay position of an event type. The client has no package dependencies. It speaks JSON-RPC 2.0 over a
-WebSocket to `/api/ss/events`:
+The logic is in `Program.cs`. `Connection.cs` holds the state of one connection and `Replay.cs` that of one
+event type; the other files at the root are the message types. The client has no package dependencies. It
+speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from` for each
-  different replay position, with the event types that have it. It exits with code 1 if a request fails
-  or gets no response within 5 seconds. If the connection drops first, it reconnects and subscribes
-  again. While connected it subscribes again every hour, because the server stops sending an event type
-  when access to it is lost, and does not start again by itself. A failure then is only printed.
-- **Events:** messages with a `method` and no `id` are events. They are handled one at a time, in the
-  order they arrive, on a thread of their own, which passes them to `Notification(method, parameters)`.
-  If it throws, the error is printed and the next event is handled.
+  different replay position, with the event types that have it. A request refused with `-32603`, `-32000`
+  or `-32001` is sent again on the same connection, after 1 second and then twice as long after each
+  further refusal, up to 1 minute. Without an answer in 30 seconds, the client drops the connection and
+  reconnects. Any other error means that the request itself is wrong, so the client exits with code 1.
+- **Order of the requests:** the server sends the replay of the first request by itself, then those of the
+  others merged in the order of their timestamps, so events keep their order within a type but not always
+  between types. The type of an event that `Notification()` failed to handle twice gets a request of its
+  own at the end until the event succeeds, because it can depend on one of another type. After each
+  further failure, another of the other requests goes first, so that each is replayed before the event.
+  One failure can be temporary, and does not change the order.
+- **Events:** messages with a `method` and no `id` are events. Each connection has a thread that passes them
+  to `Notification(method, parameters)`, one at a time and in the order they arrive. It starts once every
+  request is answered, and a refusal counts as an answer. The client reconnects only when this thread has
+  handled the events it received, because they decide where the replay starts.
+- **Failed events:** if `Notification()` throws, the client drops the connection, handles none of the events
+  after that one, and reconnects, so the event is replayed until it succeeds. The wait is 1 second, and
+  doubles with each further failure of the same event, up to 1 minute.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
-- **Reconnect:** a dropped connection is replaced at once, or after 1 second if its subscription was
-  not confirmed. A failed attempt is repeated after 1 second. An attempt that takes over 30 seconds,
-  TLS and WebSocket handshakes included, has failed.
+- **Reconnect:** a dropped connection is replaced after 1 second. The wait doubles, up to 1 minute, with each
+  connection in a row that fails or ends before every request is answered. An attempt that takes over 30
+  seconds, TLS and WebSocket handshakes included, has failed. After a `401` the wait is 5 minutes, because
+  the server also sends that when it could not read the key. After a `403` or close code `1008` the client
+  exits with code 1, once it has handled the events it received: the cause has to be fixed first. The client
+  also reconnects every hour, because the server stops sending an event type when access to it is lost, and
+  does not start again by itself. Subscribing again on the open connection would not end a replay under way.
 - **Replay:** each event type has a replay position of its own. With one for all, the other types would
   move it on while the server is not sending a type, and what was missed of that type would be lost. The
   server replays only events later than `from`, and can publish an event after another with a later
-  timestamp. So once `Notification()` returns, the replay position becomes ten minutes before the
-  event's `params.timestamp`, unless that would move it back, and is sent as `from` on the next
-  subscribe. An event that is not later than the position first moves it to 1 ms before that event.
-  Events already handled are then sent again: the client skips those it remembers, which are the ones
-  later than the position. It recognises them by a hash of the method and the whole of `params`, so an
-  event is handled again if the user's access to its fields has changed. That is deliberate: matching on
-  the timestamp and record ID could drop one of two changes made in the same millisecond. An event whose
-  handler throws is not remembered, and is handled again if a later replay includes it.
+  timestamp. So once `Notification()` returns, the position becomes ten minutes before the event's
+  `params.timestamp`, or before the present time if that is earlier, unless that would move it back. An
+  event that is not later than the position moves it to 1 ms before that event until it is handled. When it
+  is the first of its type, the position moves to ten minutes before it, but not to before `FROM` unless the
+  event itself is earlier, and goes on from there.
+- **Handled events:** those are then sent again, so the client skips the ones it remembers: the last 1000 of
+  the type, and any later than the position. It recognises them by a hash of the method and the whole of
+  `params`, so an event is handled again if the user's access to its fields has changed. That is deliberate:
+  matching on the timestamp and record ID could drop one of two changes made in the same millisecond.
 - **Stored position:** `.replay_timestamp` in the working directory holds a line with the position and
-  name of each event type, then one with the time, hash and event type of each remembered event,
-  separated by tabs. It is read only when the client starts. A file with only a timestamp, as earlier
-  versions wrote, is valid and applies to every event type. The file is overwritten in place, never
-  emptied first, so a failed write keeps the positions it holds. An event type with no valid stored
-  position is replayed from `FROM` or else the time the client started, which is stored when the first
-  event arrives.
+  name of each event type, then one with the time, hash and event type of each remembered event later than
+  its position, separated by spaces. It is read only when the client starts. A file with only a timestamp,
+  as earlier versions wrote, is valid and applies to every event type. A position later than the present
+  time is limited to it, unless the file has a handled event of the type: the clock of the client is then
+  behind. The file is overwritten in place, never emptied first, so a failed write keeps the positions it
+  holds. An event type with no valid stored position is replayed from `FROM`, or else from ten minutes
+  before the client started, which is stored when the first event arrives.
 
 ## Conventions
 
 - Keep the `ENTER YOUR INTEGRATION CODE HERE` comments in `Notification()`. The README tells
   customers to look for them.
 - `Notification()` does not run on the thread that reads the socket, so that heartbeats are answered
-  while it works. Events received in the meantime wait in memory, without a limit.
+  while it works. Events received in the meantime wait in memory, without a limit. It is synchronous: the
+  client cannot see an exception from `async void` code, and would count the event as handled.
+- `replays` and `failures` have no lock: only the event thread uses them while it runs, and the main thread
+  waits for it to end before it subscribes again.
 - `SsApiEventParams` has properties for `timestamp`, `user` and `data`. Any other field of an event is
   kept in `OtherFields`.
 - `ClientWebSocket` allows only one send at a time. Send through `Send()`, which holds a lock for it.

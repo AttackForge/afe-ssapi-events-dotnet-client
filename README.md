@@ -82,9 +82,9 @@ If your client is successfully subscribed to the events, you should see similar 
 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
-After a restart there can be several of these lines, because event types are replayed from different
-times. The client also subscribes again every hour, so that events resume after your access to them
-was removed and then restored.
+After a restart there can be several of these lines, because event types with different replay positions
+are subscribed to separately. The client also reconnects every hour, so that events resume after your
+access to them was removed and then restored.
 
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
@@ -97,9 +97,53 @@ Your code will replace the following section within this file:
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
 
-Your code handles one event at a time, in the order they arrive. If it throws an exception, the client
-prints it and goes on with the next event.
+### How events are handled
 
-The same event can arrive more than once, for example when the client stops while handling it, or when
-your access to some of its fields changes before it is replayed. Make sure that your code can handle an
-event twice.
+  * Events are handled one at a time, in the order they arrive. An event counts as handled when
+  `Notification()` returns without an exception, so wait in it for any asynchronous work, such as with
+  `.GetAwaiter().GetResult()`. Do not make it `async void`.
+  * If your code throws an exception, the client reconnects and receives that event again. Later events wait
+  until it succeeds. The client waits 1 second before it reconnects, and twice as long after each further
+  failure of that event, up to 1 minute. To skip an event that cannot be handled, catch the exception.
+  * After a reconnect or restart, the missed events of one type arrive before those of another, so an update
+  can arrive before the event that created the record. Throw an exception for such an update: from its second
+  failure on, the client asks for the events of another type first each time it reconnects, until the update
+  succeeds. With several event types, that can take a few more failures.
+  * The same event can arrive more than once, for example when the client stops while handling it, or when
+  your access to some of its fields changes before it is replayed. Make sure that your code can handle an
+  event twice.
+  * The client does not limit how long `Notification()` can take. While it runs, no other event is handled,
+  and the client does not reconnect if the connection drops. Set a time limit on any request your code makes.
+
+## Missed events
+
+The client keeps a replay position for each event type in a file named `.replay_timestamp`, in the directory
+you run it from. The position is ten minutes before the latest event handled, because events do not always
+arrive in the order of their timestamps. When the client reconnects or restarts, it receives the events of
+each type later than its position, and skips those it remembers handling.
+
+  * On the first start there is no stored position, so the client receives events from ten minutes before it
+  starts. To receive earlier ones, set the environment variable `FROM` to an ISO 8601 timestamp, such as
+  `2026-01-31T00:00:00.000Z`. A time without a time zone is UTC.
+  * Once a position is stored for an event type, `FROM` is ignored for it. To use `FROM` again for every type,
+  stop the client and delete the file.
+  * Keep the file when you move or redeploy the client. In a container, store it on a volume. If it is lost,
+  events sent while the client was stopped are missed unless you set `FROM`.
+  * Run each copy of the client from its own directory, so that they do not share the file.
+
+## Troubleshooting
+
+  * **"Subscription request ... failed" and "Trying again":** the server refused the subscription because of a
+  temporary error, or because you have no access to any event (code `-32001`). The client keeps trying, up to
+  1 minute apart, and receives events once your access is given or restored.
+  * **The client exits with "The request is wrong":** trying again does not change the result. Check the error
+  printed before it, and the values of `EVENTS` and `FROM`.
+  * **The client exits with "Trying again does not help":** the server refused the connection with status 403, or
+  closed it because your API key or the AttackForge licence is no longer valid. Fix the cause, then start the
+  client again. It does not restart itself after it exits.
+  * **"Check X_SSAPI_KEY":** the server refused the connection with status 401, because the API key is wrong or
+  the server could not read it. The client tries again every 5 minutes.
+  * **The client keeps printing connection errors:** it tries again after 1 second, and waits twice as long after
+  each further failure, up to 1 minute. Check `HOSTNAME`, `PORT` and your network access to the tenant.
+  * **"Waiting for Notification() to finish before reconnecting":** the connection dropped, or was closed for the
+  hourly reconnect, while your code was still handling an event. The client reconnects when your code finishes.

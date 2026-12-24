@@ -54,6 +54,8 @@ namespace com.attackforge.tests
             process.BeginErrorReadLine();
         }
 
+        public int Id => process.Id;
+
         public string Output
         {
             get

@@ -1,7 +1,7 @@
 ﻿using System;
+using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -15,30 +15,36 @@ namespace com.attackforge
 {
     class Program
     {
-        static ClientWebSocket webSocket = null;
-        static ConcurrentDictionary<string, TaskCompletionSource<JsonRpcResponse>> pendingRequests;
-        static System.Timers.Timer heartbeatTimer;
-
-        // The connection that heartbeatTimer watches. A timeout can still run after webSocket has been replaced.
-        static ClientWebSocket watchedSocket = null;
-
-        static volatile bool subscribed;
-
         // Covers the TLS and WebSocket handshakes too, which a server or proxy may never complete
         static TimeSpan connectTimeout = TimeSpan.FromSeconds(30);
 
-        // Handled one at a time, in the order they arrive, on a thread of their own
-        static readonly BlockingCollection<(string Method, JsonElement Parameters)> receivedEvents = new BlockingCollection<(string Method, JsonElement Parameters)>();
+        // The server answers without waiting for a replay to end, so a long one does not use up this time
+        static TimeSpan subscribeTimeout = TimeSpan.FromSeconds(30);
 
-        // ClientWebSocket allows only one send at a time
-        static readonly SemaphoreSlim sendLock = new SemaphoreSlim(1);
+        // The server sends a heartbeat every 30 seconds
+        static TimeSpan heartbeatTimeout = TimeSpan.FromSeconds(31);
 
-        // The server stops sending an event type when access to it is lost, and starts again only after another subscribe
-        static TimeSpan resubscribeInterval = TimeSpan.FromHours(1);
+        // Doubles with each failure in a row, up to the maximum
+        static TimeSpan retryDelay = TimeSpan.FromSeconds(1);
+        static TimeSpan maxRetryDelay = TimeSpan.FromMinutes(1);
+
+        // After a 401, which the server also answers when it could not read the API key
+        static TimeSpan unauthorizedDelay = TimeSpan.FromMinutes(5);
+
+        // The server stops sending an event type when access to it is lost, and starts again only after another subscribe.
+        // Subscribing again on the same connection would not end a replay under way, whose events would then arrive twice.
+        static TimeSpan reconnectInterval = TimeSpan.FromHours(1);
+
+        // Errors that can pass: an internal error, a server error, and no access to any event.
+        // Others mean that the request itself is wrong.
+        static readonly int[] temporaryErrors = { -32603, -32000, -32001 };
+
+        // Connections in a row that failed, or dropped before every subscribe request had an answer
+        static int failedConnections = 0;
 
         // The replay of each event type. With one for all, other types would move it on while the server is not sending a type.
         // Read from .replay_timestamp only once, as the file may not be writable.
-        static readonly ConcurrentDictionary<string, Replay> replays = new ConcurrentDictionary<string, Replay>();
+        static readonly Dictionary<string, Replay> replays = new Dictionary<string, Replay>();
 
         // Whether .replay_timestamp holds what replays does
         static bool replaysStored = false;
@@ -46,7 +52,12 @@ namespace com.attackforge
         // How long before the latest event a replay starts, because one with an earlier timestamp can be published after it
         static readonly TimeSpan replayOverlap = TimeSpan.FromMinutes(10);
 
-        static readonly string startTimestamp = FormatTimestamp(DateTimeOffset.UtcNow);
+        // The most events to remember of each type, apart from those that a replay would include
+        static int maxHandledEvents = 1000;
+
+        // Failures of each event since it last succeeded, by its hash, with the last to fail at the end.
+        // Counted for each, because events of two types that both fail take turns.
+        static readonly OrderedDictionary<string, (string Type, DateTimeOffset? Time, int Count)> failures = new OrderedDictionary<string, (string Type, DateTimeOffset? Time, int Count)>();
 
 
         static void Notification(String method, SsApiEventParams parameters)
@@ -67,40 +78,13 @@ namespace com.attackforge
 
         static void Main(string[] args)
         {
-            pendingRequests = new ConcurrentDictionary<string, TaskCompletionSource<JsonRpcResponse>>();
-
-            heartbeatTimer = new System.Timers.Timer(30000 + 1000);
-
-            heartbeatTimer.Elapsed += (source, e) =>
+            foreach (string name in new[] { "HOSTNAME", "EVENTS", "X_SSAPI_KEY" })
             {
-                Console.WriteLine("No heartbeat received - dropping the connection");
-                TerminateWebSocket(watchedSocket);
-            };
-
-            new Thread(HandleEvents) { IsBackground = true }.Start();
-
-            // A loop, because connecting again from within Connect() would add to the stack each time
-            while (true)
-            {
-                Connect();
-            }
-        }
-
-        // Returns once the connection has dropped, or could not be made
-        private static void Connect()
-        {
-            Console.Write("Connecting...");
-
-            if (Environment.GetEnvironmentVariable("HOSTNAME") == null)
-            {
-                Console.WriteLine("Environment variable HOSTNAME is undefined");
-                Environment.Exit(1);
-            }
-
-            if (Environment.GetEnvironmentVariable("EVENTS") == null)
-            {
-                Console.WriteLine("Environment variable EVENTS is undefined");
-                Environment.Exit(1);
+                if (Environment.GetEnvironmentVariable(name) == null)
+                {
+                    Console.WriteLine("Environment variable {0} is undefined", name);
+                    Environment.Exit(1);
+                }
             }
 
             if (EventTypes().Length == 0)
@@ -109,58 +93,107 @@ namespace com.attackforge
                 Environment.Exit(1);
             }
 
-            if (Environment.GetEnvironmentVariable("X_SSAPI_KEY") == null)
+            LoadReplays();
+
+            // A loop, because connecting again from within Connect() would add to the stack each time
+            while (true)
             {
-                Console.WriteLine("Environment variable X_SSAPI_KEY is undefined");
-                Environment.Exit(1);
+                Connect();
             }
+        }
 
-            string port = "443";
+        // Returns once the connection has dropped, or could not be made, and it is time to connect again
+        private static void Connect()
+        {
+            Console.Write("Connecting...");
 
-            if (Environment.GetEnvironmentVariable("PORT") != null)
-            {
-                port = Environment.GetEnvironmentVariable("PORT");
-            }
+            string port = Environment.GetEnvironmentVariable("PORT") ?? "443";
+            Uri uri = new Uri(string.Format("wss://{0}:{1}/api/ss/events", Environment.GetEnvironmentVariable("HOSTNAME"), port));
 
-            webSocket = new ClientWebSocket();
+            Connection connection = new Connection();
 
-            webSocket.Options.SetRequestHeader("X-SSAPI-KEY", Environment.GetEnvironmentVariable("X_SSAPI_KEY"));
+            connection.Socket.Options.SetRequestHeader("X-SSAPI-KEY", Environment.GetEnvironmentVariable("X_SSAPI_KEY"));
+
+            // Keeps the status of an answer that refuses the connection
+            connection.Socket.Options.CollectHttpResponseDetails = true;
 
             // This is to trust all certificates including self signed - not recommended for production
-            //webSocket.Options.RemoteCertificateValidationCallback = (sender, certificate, chain, sslPolicyErrors) =>
+            //connection.Socket.Options.RemoteCertificateValidationCallback = (sender, certificate, chain, sslPolicyErrors) =>
             //{
             //    return true;
             //};
 
-            Uri uri = new Uri(string.Format("wss://{0}:{1}/api/ss/events", Environment.GetEnvironmentVariable("HOSTNAME"), port));
+            // Not on the thread that reads the socket, which has to answer heartbeats while Notification() works
+            Thread eventThread = new Thread(() => HandleEvents(connection)) { IsBackground = true };
+            eventThread.Start();
 
             try
             {
-                webSocket.ConnectAsync(uri, new CancellationTokenSource(connectTimeout).Token).Wait();
+                using CancellationTokenSource timeout = new CancellationTokenSource(connectTimeout);
+                connection.Socket.ConnectAsync(uri, timeout.Token).Wait();
 
                 Console.WriteLine("success");
 
-                CancellationTokenSource connectionDropped = new CancellationTokenSource();
-
-                Subscribe(connectionDropped.Token);
-                Heartbeat();
-
-                StartReceiving(connectionDropped);
+                Heartbeat(connection);
+                Subscribe(connection);
+                Receive(connection);
             }
             catch (Exception e)
             {
                 Console.WriteLine("failed");
                 Console.WriteLine(e);
 
-                Thread.Sleep(1000);
+                if (connection.Socket.HttpStatusCode == HttpStatusCode.Forbidden)
+                {
+                    Console.WriteLine("The server refused the connection with status 403");
+                    Console.WriteLine("Trying again does not help until the cause is fixed - exiting");
+                    Environment.Exit(1);
+                }
+
+                if (connection.Socket.HttpStatusCode == HttpStatusCode.Unauthorized)
+                {
+                    Console.WriteLine("Check X_SSAPI_KEY - trying again in {0} s", unauthorizedDelay.TotalSeconds);
+                    connection.RetryAfter(unauthorizedDelay);
+                }
             }
+
+            connection.HeartbeatTimer.Dispose();
+            connection.Drop();
+            connection.Dropped.Cancel();
+            connection.Subscribed.TrySetResult(false);
+            connection.Events.CompleteAdding();
+
+            failedConnections = connection.Subscribed.Task.Result ? 0 : failedConnections + 1;
+            long retryAt = Environment.TickCount64 + (long)RetryDelay(Math.Max(failedConnections, 1)).TotalMilliseconds;
+
+            // The events still being handled decide where the next replay starts
+            if (!eventThread.Join(retryDelay))
+            {
+                Console.WriteLine("Waiting for Notification() to finish before reconnecting");
+                eventThread.Join();
+            }
+
+            if (connection.Socket.CloseStatus == WebSocketCloseStatus.PolicyViolation)
+            {
+                Console.WriteLine("The server closed the connection: {0}", connection.Socket.CloseStatusDescription);
+                Console.WriteLine("Trying again does not help until the cause is fixed - exiting");
+                Environment.Exit(1);
+            }
+
+            connection.Socket.Dispose();
+
+            long wait = Math.Max(retryAt, connection.RetryAt) - Environment.TickCount64;
+            Thread.Sleep((int)Math.Max(wait, 0));
         }
 
-        private static void Heartbeat()
+        private static TimeSpan RetryDelay(int failures)
         {
-            heartbeatTimer.Stop();
-            watchedSocket = webSocket;
-            heartbeatTimer.Start();
+            return TimeSpan.FromSeconds(Math.Min(retryDelay.TotalSeconds * Math.Pow(2, failures - 1), maxRetryDelay.TotalSeconds));
+        }
+
+        private static void Heartbeat(Connection connection)
+        {
+            connection.HeartbeatTimer.Change(heartbeatTimeout, Timeout.InfiniteTimeSpan);
         }
 
         private static string[] EventTypes()
@@ -173,125 +206,204 @@ namespace com.attackforge
             return time.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
         }
 
+        // Null if it is not valid. One from before 1970 is not either: it means that no time was set.
         private static DateTimeOffset? ParseTimestamp(string timestamp)
         {
-            return DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) ? time : null;
+            if (!DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) || time < DateTimeOffset.UnixEpoch)
+            {
+                return null;
+            }
+
+            // Whole milliseconds, as they are sent and stored
+            return DateTimeOffset.FromUnixTimeMilliseconds(time.ToUnixTimeMilliseconds());
         }
 
-        // Not on the thread that reads the socket, which has to answer heartbeats while Notification() works
-        private static void HandleEvents()
+        private static DateTimeOffset Earliest(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
+
+        private static DateTimeOffset Latest(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
+
+        // Handles the events of a connection one at a time, in the order they arrive. Returns once it has dropped and none is left.
+        private static void HandleEvents(Connection connection)
         {
-            foreach ((string method, JsonElement parameters) in receivedEvents.GetConsumingEnumerable())
+            connection.Subscribed.Task.Wait();
+
+            bool failed = false;
+
+            foreach ((string method, JsonElement parameters) in connection.Events.GetConsumingEnumerable())
             {
-                try
+                DateTimeOffset? time = parameters.TryGetProperty("timestamp", out JsonElement timestamp) && timestamp.ValueKind == JsonValueKind.String
+                    ? ParseTimestamp(timestamp.GetString())
+                    : null;
+
+                // A replayed event has the same hash, unless the user's access to its fields has changed. It is then handled again.
+                // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
+                string hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(method + "\n" + parameters.GetRawText())));
+
+                // The server sends only the event types subscribed to, which all have a replay
+                if (!replays.TryGetValue(method, out Replay replay))
                 {
-                    HandleEvent(method, parameters);
+                    replays[method] = replay = new Replay { From = DateTimeOffset.UtcNow };
+                    replaysStored = false;
                 }
-                catch (Exception e)
+
+                DateTimeOffset position = replay.From;
+
+                if (time <= position)
                 {
-                    Console.WriteLine("Failed to handle event - continuing with the next");
-                    Console.WriteLine(e);
+                    IncludeInReplay(replay, time.Value);
+                }
+
+                // Not stored before the first event, because FROM is ignored from then on
+                if (!replaysStored || !File.Exists(".replay_timestamp"))
+                {
+                    StoreReplays();
+                }
+
+                // The replay includes this event, and those after it, once more
+                if (failed)
+                {
+                    continue;
+                }
+
+                // Without a valid timestamp, an equal event can be a new one
+                if (time == null || !replay.HandledEvents.ContainsKey(hash))
+                {
+                    try
+                    {
+                        Notification(method, JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText()));
+                        ClearFailures(method, time);
+                    }
+                    catch (Exception e)
+                    {
+                        TimeSpan delay = RetryDelay(CountFailure(method, time, hash));
+                        Console.WriteLine("Failed to handle event - reconnecting in {0} s to replay it", delay.TotalSeconds);
+                        Console.WriteLine(e);
+
+                        failed = true;
+                        connection.RetryAfter(delay);
+                        connection.Drop();
+                        continue;
+                    }
+                }
+
+                // Only once the event is handled, so that it is replayed if the client stops before then
+                if (time != null)
+                {
+                    RememberEvent(replay, position, hash, time.Value);
                 }
             }
         }
 
-        private static void HandleEvent(string method, JsonElement parameters)
+        // Moves the position to before an event that a replay would leave out, until the event is handled
+        private static void IncludeInReplay(Replay replay, DateTimeOffset time)
         {
-            SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
-            DateTimeOffset? time = ParseTimestamp(payload.Timestamp);
+            DateTimeOffset from = time.AddMilliseconds(-1);
 
-            // A replayed event has the same hash, unless the user's access to its fields has changed. It is then handled again.
-            // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
-            string hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(method + "\n" + parameters.GetRawText())));
+            // The first event shows that the replay started too late, so others before it can still arrive.
+            // Those from before FROM are not wanted.
+            if (replay.HandledEvents.Count == 0)
+            {
+                DateTimeOffset start = ParseTimestamp(Environment.GetEnvironmentVariable("FROM")) ?? DateTimeOffset.MinValue;
+                from = Earliest(from, Latest(time - replayOverlap, start));
+            }
 
-            Replay replay = replays.GetOrAdd(method, _ => new Replay { From = startTimestamp });
+            replay.From = from;
+            replaysStored = false;
+        }
 
-            // Without a valid timestamp, an equal event can be a new one
-            if (time != null && replay.HandledEvents.ContainsKey(hash))
+        private static void RememberEvent(Replay replay, DateTimeOffset position, string hash, DateTimeOffset time)
+        {
+            // Never ends up further back, because the events before the position can be forgotten.
+            // Only where the first replay starts can move back, to before the first event.
+            DateTimeOffset earliest = replay.HandledEvents.Count > 0 ? position : replay.From;
+
+            // Not past the present time, or one event with a wrong time would lose the later ones
+            DateTimeOffset from = Latest(earliest, Earliest(time, DateTimeOffset.UtcNow) - replayOverlap);
+
+            // Skipping an event of a replay usually changes nothing
+            if (from == replay.From && replay.HandledEvents.ContainsKey(hash))
             {
                 return;
             }
 
-            // A replay has to include this event until it is handled
-            if (time <= ParseTimestamp(replay.From))
-            {
-                replay.From = FormatTimestamp(time.Value.AddMilliseconds(-1));
-                replaysStored = false;
-            }
+            replay.From = from;
+            replay.HandledEvents.TryAdd(hash, time);
 
-            // With nothing stored, a client that stops while handling this event would not start again from here.
-            // Not stored before the first event, because FROM is ignored from then on.
-            if (!replaysStored || !File.Exists(".replay_timestamp"))
-            {
-                StoreReplays();
-            }
+            // Forgets the oldest first, but none that is still to come in a replay
+            int excess = Math.Max(replay.HandledEvents.Count - maxHandledEvents, 0);
 
-            Notification(method, payload);
-
-            // Only once the event is handled, so that it is replayed if the client stops before then
-            if (time != null)
-            {
-                RememberEvent(replay, hash, time.Value);
-                StoreReplays();
-            }
-        }
-
-        private static void RememberEvent(Replay replay, string hash, DateTimeOffset time)
-        {
-            DateTimeOffset? from = ParseTimestamp(replay.From);
-
-            if (from == null || time - replayOverlap > from)
-            {
-                from = time - replayOverlap;
-                replay.From = FormatTimestamp(from.Value);
-            }
-
-            replay.HandledEvents[hash] = time;
-
-            foreach (string old in replay.HandledEvents.Where(handled => handled.Value <= from).Select(handled => handled.Key).ToList())
+            foreach (string old in replay.HandledEvents.Where(handled => handled.Value <= from).Take(excess).Select(handled => handled.Key).ToList())
             {
                 replay.HandledEvents.Remove(old);
             }
+
+            StoreReplays();
         }
 
-        // Each line has a time and an event type, with a hash between them when it is of a handled event.
-        // An earlier version of the client stored only one time, for all event types.
+        // Returns how many times the event has failed
+        private static int CountFailure(string type, DateTimeOffset? time, string hash)
+        {
+            int count = failures.TryGetValue(hash, out var failure) ? failure.Count + 1 : 1;
+
+            failures.Remove(hash);
+            failures.Add(hash, (type, time, count));
+
+            return count;
+        }
+
+        // Also of earlier events of the type. They came before this one in the replay, so they no longer fail, but can have
+        // another hash than when they did.
+        private static void ClearFailures(string type, DateTimeOffset? time)
+        {
+            foreach (string hash in failures.Where(failure => failure.Value.Type == type && !(failure.Value.Time > time)).Select(failure => failure.Key).ToList())
+            {
+                failures.Remove(hash);
+            }
+        }
+
+        // Each line has a time and an event type, with a hash between them when it is of a handled event
         private static void LoadReplays()
         {
             try
             {
-                string[] lines = File.ReadAllText(".replay_timestamp").Trim().Split('\n');
+                string[] lines = File.ReadAllText(".replay_timestamp").Trim().Split('\n', StringSplitOptions.TrimEntries);
 
-                foreach (string[] fields in lines.Select(line => line.Trim().Split('\t')))
+                // An earlier version of the client stored only one timestamp, for all event types
+                if (ParseTimestamp(lines[0]) is DateTimeOffset shared)
+                {
+                    lines = EventTypes().Select(type => FormatTimestamp(shared) + " " + type).ToArray();
+                }
+
+                foreach (string[] fields in lines.Select(line => line.Split(' ')))
                 {
                     if (ParseTimestamp(fields[0]) is not DateTimeOffset time)
                     {
                         continue;
                     }
 
-                    if (fields.Length == 1)
+                    if (fields.Length == 2)
                     {
-                        foreach (string type in EventTypes())
-                        {
-                            replays[type] = new Replay { From = fields[0] };
-                        }
+                        replays[fields[1]] = new Replay { From = time };
                     }
-                    else if (fields.Length == 2)
-                    {
-                        replays[fields[1]] = new Replay { From = fields[0] };
-                    }
-                    else if (replays.TryGetValue(fields[2], out Replay replay))
+                    else if (fields.Length == 3 && replays.TryGetValue(fields[2], out Replay replay))
                     {
                         replay.HandledEvents[fields[1]] = time;
                     }
                 }
 
-                foreach ((string type, Replay replay) in replays)
+                // With a handled event, a position past the present time is right: the clock of the client is behind.
+                // Moved back, events already handled would be handled again.
+                foreach (Replay replay in replays.Values.Where(replay => replay.HandledEvents.Count == 0))
                 {
-                    Console.WriteLine("Loaded replay timestamp from storage: {0} {1}", replay.From, type);
+                    replay.From = Earliest(replay.From, DateTimeOffset.UtcNow);
                 }
 
-                if (replays.IsEmpty)
+                foreach ((string type, Replay replay) in replays)
+                {
+                    Console.WriteLine("Loaded replay timestamp from storage: {0} {1}", FormatTimestamp(replay.From), type);
+                }
+
+                if (replays.Count == 0)
                 {
                     Console.WriteLine("Invalid timestamp stored in \".replay_timestamp\"");
                 }
@@ -301,110 +413,87 @@ namespace com.attackforge
                 // Nothing is stored before the first event
             }
 
+            // Also a type added to EVENTS after the others were stored
             string[] missing = EventTypes().Where(type => !replays.ContainsKey(type)).ToArray();
             replaysStored = missing.Length == 0;
 
-            if (missing.Length > 0)
+            if (missing.Length == 0)
             {
-                string from = startTimestamp;
+                return;
+            }
 
-                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FROM")))
+            if (replays.Count > 0)
+            {
+                Console.WriteLine("No valid timestamp stored for: {0}", string.Join(", ", missing));
+            }
+
+            // Earlier than now, because the clock of the client can be ahead of the server's
+            DateTimeOffset start = DateTimeOffset.UtcNow - replayOverlap;
+            string from = Environment.GetEnvironmentVariable("FROM");
+
+            if (!string.IsNullOrEmpty(from))
+            {
+                if (ParseTimestamp(from) is not DateTimeOffset parsed)
                 {
-                    from = Environment.GetEnvironmentVariable("FROM");
-                    Console.WriteLine("Loaded replay timestamp from environment: {0}", from);
+                    Console.WriteLine("Environment variable FROM is not a valid ISO 8601 timestamp: {0}", from);
+                    Environment.Exit(1);
+                    return;
                 }
 
-                foreach (string type in missing)
-                {
-                    replays[type] = new Replay { From = from };
-                }
+                // Not past the present time, or events until then would be missed
+                start = Earliest(parsed, DateTimeOffset.UtcNow);
+                Console.WriteLine("Loaded replay timestamp from environment: {0}", FormatTimestamp(start));
+            }
+
+            foreach (string type in missing)
+            {
+                replays[type] = new Replay { From = start };
             }
         }
 
-        private static async void ProcessCompleteMessage(string text)
+        private static void ProcessCompleteMessage(Connection connection, string text)
         {
             try
             {
-                JsonDocument json = JsonDocument.Parse(text);
+                JsonElement message = JsonDocument.Parse(text).RootElement;
 
-                if (json.RootElement.ValueKind == JsonValueKind.Object)
+                if (message.ValueKind != JsonValueKind.Object || !message.TryGetProperty("jsonrpc", out JsonElement jsonrpc) || jsonrpc.GetString() != "2.0")
                 {
-                    JsonElement jsonrpc = new JsonElement();
+                    return;
+                }
 
-                    if (json.RootElement.TryGetProperty("jsonrpc", out jsonrpc) && jsonrpc.GetString() == "2.0")
+                bool methodExists = message.TryGetProperty("method", out JsonElement method) && method.ValueKind == JsonValueKind.String;
+                bool parametersExists = message.TryGetProperty("params", out JsonElement parameters) && parameters.ValueKind == JsonValueKind.Object;
+                bool resultExists = message.TryGetProperty("result", out JsonElement result);
+                bool errorExists = message.TryGetProperty("error", out JsonElement error);
+                bool idExists = message.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String;
+
+                if (methodExists && parametersExists && !idExists)
+                {
+                    connection.Events.Add((method.GetString(), parameters));
+                }
+                else if (methodExists && idExists)
+                {
+                    if (method.GetString() == "heartbeat")
                     {
-                        JsonElement method = new JsonElement();
-                        bool methodExists = json.RootElement.TryGetProperty("method", out method) && method.ValueKind == JsonValueKind.String;
-
-                        JsonElement parameters = new JsonElement();
-                        bool parametersExists = json.RootElement.TryGetProperty("params", out parameters) && parameters.ValueKind == JsonValueKind.Object;
-
-                        JsonElement result = new JsonElement();
-                        bool resultExists = json.RootElement.TryGetProperty("result", out result);
-
-                        JsonElement error = new JsonElement();
-                        bool errorExists = json.RootElement.TryGetProperty("error", out error);
-
-                        JsonElement id = new JsonElement();
-                        bool idExists = json.RootElement.TryGetProperty("id", out id) && id.ValueKind == JsonValueKind.String;
-
-
-                        if (methodExists && parametersExists && !idExists)
+                        AnswerHeartbeat(connection, id.GetString());
+                    }
+                }
+                else if ((resultExists || errorExists) && idExists)
+                {
+                    if (connection.PendingRequests.TryRemove(id.GetString(), out TaskCompletionSource<JsonRpcResponse> request))
+                    {
+                        request.SetResult(new JsonRpcResponse
                         {
-                            receivedEvents.Add((method.GetString(), parameters));
-                        }
-                        else if (methodExists && idExists)
+                            Id = id.GetString(),
+                            Result = resultExists ? result : null,
+                            Error = errorExists ? error : null
+                        });
+
+                        // A refusal counts as an answer, so that the events of other types do not wait for this one
+                        if (connection.PendingRequests.IsEmpty)
                         {
-                            if (method.GetString() == "heartbeat")
-                            {
-                                Heartbeat();
-
-                                HeartbeatResponse heartbeatResponse = new HeartbeatResponse
-                                {
-                                    JsonRPC = "2.0",
-                                    ID = id.GetString(),
-                                    Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz", CultureInfo.InvariantCulture)
-                                };
-
-                                // The client may have reconnected, and replaced webSocket, by the time the reply fails
-                                ClientWebSocket heartbeatSocket = webSocket;
-
-                                try
-                                {
-                                    await Send(heartbeatSocket, heartbeatResponse);
-                                }
-                                catch
-                                {
-                                    Console.WriteLine("Failed to respond to Heartbeat");
-                                    TerminateWebSocket(heartbeatSocket);
-                                }
-			                }
-                        }
-                        else if (resultExists && idExists)
-                        {
-                            JsonRpcResponse response = new JsonRpcResponse
-                            {
-                                Id = id.GetString(),
-                                Result = result
-                            };
-
-                            if (pendingRequests.ContainsKey(id.GetString())) 
-			                {
-                                pendingRequests[id.ToString()].SetResult(response);
-			                }
-                        }
-                        else if (errorExists && idExists)
-                        {
-				            JsonRpcResponse response = new JsonRpcResponse
-				            {
-				                Id = id.GetString(),
-				                Error = error
-				            };
-
-                            if (pendingRequests.ContainsKey(id.GetString())) 
-			                {
-                                pendingRequests[id.ToString()].SetResult(response);
-			                }
+                            connection.Subscribed.TrySetResult(true);
                         }
                     }
                 }
@@ -416,78 +505,95 @@ namespace com.attackforge
             }
         }
 
-        private static void StartReceiving(CancellationTokenSource connectionDropped)
+        private static void AnswerHeartbeat(Connection connection, string id)
         {
-            bool run = true;
+            Heartbeat(connection);
 
+            try
+            {
+                Send(connection, new HeartbeatResponse
+                {
+                    JsonRPC = "2.0",
+                    ID = id,
+                    Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz", CultureInfo.InvariantCulture)
+                });
+            }
+            catch
+            {
+                Console.WriteLine("Failed to respond to Heartbeat");
+                connection.Drop();
+            }
+        }
+
+        // Returns once the connection has dropped, or has lasted for the reconnect interval
+        private static void Receive(Connection connection)
+        {
             byte[] buffer = new byte[1024];
             MemoryStream message = new MemoryStream();
 
-            while (run)
+            using CancellationTokenSource interval = new CancellationTokenSource(reconnectInterval);
+
+            while (true)
             {
+                WebSocketReceiveResult result;
+
                 try
                 {
-                    Task<WebSocketReceiveResult> task = webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), new CancellationTokenSource().Token);
-                    task.Wait();
-
-                    WebSocketReceiveResult result = task.Result;
-
-                    message.Write(buffer, 0, result.Count);
-
-                    if (result.EndOfMessage)
-                    {
-                        if (message.Length > 0)
-                        { 
-                            // Decoded as a whole, because a read can end part way through a character
-                            ProcessCompleteMessage(new UTF8Encoding().GetString(message.ToArray()));
-			            }
-
-                        message.SetLength(0);
-                    }
-
+                    result = connection.Socket.ReceiveAsync(new ArraySegment<byte>(buffer), interval.Token).GetAwaiter().GetResult();
                 }
                 catch
                 {
-                    run = false;
+                    Console.WriteLine(interval.IsCancellationRequested ? "Connection closed for the hourly reconnect" : "Connection dropped");
+                    return;
                 }
-            }
 
-            // Started again once there is a new connection, which it could otherwise drop while connecting
-            heartbeatTimer.Stop();
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    Console.WriteLine("Connection closed by the server");
+                    return;
+                }
 
-            // Ends a send that is still waiting, which would otherwise hold up those on the next connection
-            TerminateWebSocket(webSocket);
+                message.Write(buffer, 0, result.Count);
 
-            connectionDropped.Cancel();
+                if (result.EndOfMessage)
+                {
+                    if (message.Length > 0)
+                    {
+                        // Decoded as a whole, because a read can end part way through a character
+                        ProcessCompleteMessage(connection, new UTF8Encoding().GetString(message.ToArray()));
+                    }
 
-            // A server that drops every connection before it answers would otherwise be retried without pause
-            if (!subscribed)
-            {
-                Thread.Sleep(1000);
+                    message.SetLength(0);
+                }
             }
         }
 
         private static void StoreReplays()
         {
-            // The timestamps go first, because a write that is cut short loses the end
-            IEnumerable<string> timestamps = replays.Select(replay => replay.Value.From + "\t" + replay.Key);
-            IEnumerable<string> handledEvents = replays.SelectMany(replay => replay.Value.HandledEvents
-                .Select(handled => FormatTimestamp(handled.Value) + "\t" + handled.Key + "\t" + replay.Key));
+            // The positions go first, because a write that is cut short loses the end
+            IEnumerable<string> positions = replays.Select(replay => FormatTimestamp(replay.Value.From) + " " + replay.Key);
 
-            byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", timestamps.Concat(handledEvents)));
+            // A replay includes the events handled after the position, so a restarted client has to skip them
+            IEnumerable<string> handledEvents = replays.SelectMany(replay => replay.Value.HandledEvents
+                .Where(handled => handled.Value > replay.Value.From)
+                .Select(handled => FormatTimestamp(handled.Value) + " " + handled.Key + " " + replay.Key));
+
+            byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", positions.Concat(handledEvents)));
             replaysStored = false;
 
             try
             {
-                // Not emptied first, so that a failed write leaves the stored timestamps as they were
+                // Not emptied first, so that a failed write leaves the stored positions as they were
                 using (FileStream fs = new FileStream(".replay_timestamp", FileMode.OpenOrCreate, FileAccess.Write))
                 {
-                    // Spaces cover the rest of longer content, and are ignored when it is loaded
+                    // Spaces cover the rest of longer content, and are ignored when it is loaded if they cannot be cut off
                     byte[] buffer = new byte[Math.Max(content.Length, fs.Length)];
                     Array.Fill(buffer, (byte)' ');
                     content.CopyTo(buffer, 0);
 
                     fs.Write(buffer, 0, buffer.Length);
+                    fs.Flush(true);
+                    fs.SetLength(content.Length);
                 }
 
                 replaysStored = true;
@@ -499,123 +605,115 @@ namespace com.attackforge
             }
         }
 
-        private static async Task Send(ClientWebSocket socket, object message)
+        // ClientWebSocket allows only one send at a time
+        private static void Send(Connection connection, object message)
         {
             byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(message);
 
-            await sendLock.WaitAsync();
-
-            try
+            lock (connection.Socket)
             {
-                await socket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, new CancellationTokenSource().Token);
-            }
-            finally
-            {
-                sendLock.Release();
+                connection.Socket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, CancellationToken.None).Wait();
             }
         }
 
-        private static async void Subscribe(CancellationToken connectionDropped)
+        // Sends one request for each different replay position, with every event type that has it
+        private static void Subscribe(Connection connection)
         {
-            // The client may have reconnected, and replaced webSocket, by the time a request fails
-            ClientWebSocket subscribedSocket = webSocket;
-            subscribed = false;
+            string[] types = EventTypes();
 
-            if (replays.IsEmpty)
+            // An event that keeps failing can depend on one of another type, so its type gets a request of its own, at the end.
+            // Not after one failure, which can be temporary: events that depend on the failed one would then go first.
+            var failing = failures.Values.LastOrDefault(failure => failure.Count > 1 && types.Contains(failure.Type));
+
+            List<string[]> requests = types
+                .Where(type => type != failing.Type)
+                .GroupBy(type => replays[type].From)
+                .Select(group => group.ToArray())
+                .ToList();
+
+            if (failing.Type != null)
             {
-                LoadReplays();
+                // The server sends the replay of the first request by itself, and merges those of the others in the order of
+                // their timestamps. So each of the other requests goes first in turn, one after each failure.
+                int first = (failing.Count - 2) % Math.Max(requests.Count, 1);
+                requests = requests.Skip(first).Concat(requests.Take(first)).Append(new[] { failing.Type }).ToList();
             }
 
-            bool exitOnFailure = true;
-
-            while (!connectionDropped.IsCancellationRequested)
+            foreach (string[] events in requests)
             {
-                // One request for each different timestamp, with every event type that has it
-                await Task.WhenAll(EventTypes()
-                    .GroupBy(type => replays[type].From)
-                    .Select(types => SendSubscription(subscribedSocket, types.ToArray(), types.Key, exitOnFailure, connectionDropped))
-                    .ToList());
-
-                // A failure to subscribe again leaves the subscriptions as they were
-                exitOnFailure = false;
-
-                // Does not throw when the connection drops
-                await Task.WhenAny(Task.Delay(resubscribeInterval, connectionDropped));
+                _ = SendSubscription(connection, events, FormatTimestamp(replays[events[0]].From));
             }
         }
 
-        private static async Task SendSubscription(ClientWebSocket subscribedSocket, string[] events, string from, bool exitOnFailure, CancellationToken connectionDropped)
+        // Sends the request before it returns, and then waits for the answer. Sends it again when it is refused for now.
+        private static async Task SendSubscription(Connection connection, string[] events, string from)
         {
-            string outcome = exitOnFailure ? "exiting" : "trying again later";
-
-            Guid requestId = Guid.NewGuid();
-
-            var request = new SubscriptionRequest
-            {
-                JsonRPC = "2.0",
-                Method = "subscribe",
-                Params = new SubscriptionParams { Events = events, From = from },
-                ID = requestId.ToString()
-            };
+            string requestId = null;
 
             try
             {
-                TaskCompletionSource<JsonRpcResponse> subscriptionCompletionSource = new TaskCompletionSource<JsonRpcResponse>();
-                pendingRequests[requestId.ToString()] = subscriptionCompletionSource;
-
-
-                await Send(subscribedSocket, request);
-                Task completed = await Task.WhenAny(subscriptionCompletionSource.Task, Task.Delay(5000, connectionDropped));
-
-                if (completed == subscriptionCompletionSource.Task)
+                for (int attempt = 1; ; attempt++)
                 {
-                    JsonRpcResponse response = subscriptionCompletionSource.Task.Result;
+                    requestId = Guid.NewGuid().ToString();
 
-                    if (response.Result != null) {
-                        subscribed = true;
-                        Console.WriteLine("Subscribed to the following events: {0}", response.Result.ToString());
-                        pendingRequests.TryRemove(requestId.ToString(), out _);
-		            }
-                    else if (response.Error != null) { 
-                        Console.WriteLine("Subscription request {0} failed - {1}", response.Id, outcome);
-                        Console.WriteLine(response.Error.ToString());
-                        pendingRequests.TryRemove(requestId.ToString(), out _);
+                    TaskCompletionSource<JsonRpcResponse> answer = new TaskCompletionSource<JsonRpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    connection.PendingRequests[requestId] = answer;
 
-                        if (exitOnFailure)
-                        {
-                            Environment.Exit(1);
-                        }
-		            }
-                }
-                else if (connectionDropped.IsCancellationRequested)
-                {
-                    pendingRequests.TryRemove(requestId.ToString(), out _);
-                    Console.WriteLine("Connection dropped before subscription request {0} was answered", requestId.ToString());
-                }
-                else
-                {
-                    pendingRequests.TryRemove(requestId.ToString(), out _);
-                    Console.WriteLine("Subscription request {0} timed out - {1}", requestId.ToString(), outcome);
-
-                    if (exitOnFailure)
+                    Send(connection, new SubscriptionRequest
                     {
+                        JsonRPC = "2.0",
+                        Method = "subscribe",
+                        Params = new SubscriptionParams { Events = events, From = from },
+                        ID = requestId
+                    });
+
+                    JsonRpcResponse response = await answer.Task.WaitAsync(subscribeTimeout, connection.Dropped.Token);
+
+                    if (response.Error == null)
+                    {
+                        Console.WriteLine("Subscribed to the following events: {0}", response.Result);
+                        return;
+                    }
+
+                    Console.WriteLine("Subscription request {0} failed", requestId);
+                    Console.WriteLine(response.Error);
+
+                    if (!IsTemporary(response.Error.Value))
+                    {
+                        Console.WriteLine("The request is wrong - exiting");
                         Environment.Exit(1);
                     }
+
+                    // The connection stays open, and heartbeats keep arriving, so nothing else shows that there is no subscription
+                    TimeSpan delay = RetryDelay(attempt);
+                    Console.WriteLine("Trying again in {0} s", delay.TotalSeconds);
+                    await Task.Delay(delay, connection.Dropped.Token);
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
-                pendingRequests.TryRemove(requestId.ToString(), out _);
-
-                await Task.Delay(1000);
-                TerminateWebSocket(subscribedSocket);
+                // The connection dropped. The client subscribes again on the next one.
+            }
+            catch (TimeoutException)
+            {
+                Console.WriteLine("Subscription request {0} timed out - reconnecting", requestId);
+                connection.Drop();
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine("Subscription request {0} could not be sent - reconnecting", requestId);
+                Console.WriteLine(e.Message);
+                connection.Drop();
             }
         }
 
-        private static void TerminateWebSocket(ClientWebSocket socket)
+        private static bool IsTemporary(JsonElement error)
         {
-            // Not CloseAsync(), which waits for an answer that a silent server never sends
-            socket.Abort();
+            return error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("code", out JsonElement code)
+                && code.ValueKind == JsonValueKind.Number
+                && code.TryGetInt32(out int number)
+                && temporaryErrors.Contains(number);
         }
     }
 }
