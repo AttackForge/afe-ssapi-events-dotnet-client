@@ -674,6 +674,7 @@ namespace com.attackforge
         // While it waits, the client does not read heartbeats either. If no event is handled until the heartbeat timeout, the
         // connection drops. The replay has the events not read, except one published over ten minutes late: the position does not
         // move back for an event that the client has not read. The same goes for events missed while there is no connection.
+        // None is lost for having no timestamp, because the server gives one to every event.
         private static void WaitForEvents(Connection connection, CancellationToken interval)
         {
             int waiting = int.MaxValue;
