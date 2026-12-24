@@ -95,6 +95,16 @@ namespace com.attackforge.tests
         }
 
         [Fact]
+        public async Task ExitsWhenThereAreNoEventTypes()
+        {
+            environment["EVENTS"] = " , ";
+            StartClient();
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("Environment variable EVENTS has no event types", client.Output);
+        }
+
+        [Fact]
         public async Task SendsTheApiKeyAndSubscribesToTheEvents()
         {
             StartClient();
@@ -105,9 +115,7 @@ namespace com.attackforge.tests
 
             Assert.Equal("2.0", subscription.GetProperty("jsonrpc").GetString());
             Assert.Equal("subscribe", subscription.GetProperty("method").GetString());
-            Assert.Equal(
-                new[] { "vulnerability-created", "vulnerability-updated" },
-                subscription.GetProperty("params").GetProperty("events").EnumerateArray().Select(name => name.GetString()));
+            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
             Assert.Equal(From, ReplayedFrom(subscription));
 
             await client.WaitForOutput("Subscribed to the following events:");
@@ -252,6 +260,7 @@ namespace com.attackforge.tests
             (_, JsonElement subscription) = await AcceptSubscription();
 
             Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
         }
 
         [Fact]
@@ -339,6 +348,76 @@ namespace com.attackforge.tests
             string after = client.Output.Substring(before.Length);
             Assert.Contains("\"vulnerability_id\": \"late\"", after);
             Assert.DoesNotContain("handled-", after);
+        }
+
+        // The server may not have been sending the other type, for as long as the user had no access to it
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReplaysEachEventTypeFromItsOwnLastEvent(bool restarts)
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await WaitUntilHandled(connection);
+
+            if (restarts)
+            {
+                client.Dispose();
+                environment.Remove("FROM");
+                StartClient();
+            }
+            else
+            {
+                connection.Drop();
+            }
+
+            connection = await NextConnection();
+            JsonElement created = await ConfirmSubscription(connection);
+            JsonElement updated = await ConfirmSubscription(connection);
+
+            Assert.Equal(new[] { "vulnerability-created" }, EventTypes(created));
+            Assert.Equal(ReplayTimestamp, ReplayedFrom(created));
+            Assert.Equal(new[] { "vulnerability-updated" }, EventTypes(updated));
+            Assert.Equal(From, ReplayedFrom(updated));
+        }
+
+        [Fact]
+        public async Task ReplaysAnAddedEventTypeFromTheEnvironment()
+        {
+            environment["EVENTS"] = "vulnerability-created";
+            environment.Remove("FROM");
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await WaitUntilHandled(connection);
+            client.Dispose();
+
+            environment["EVENTS"] = "vulnerability-updated,vulnerability-created";
+            environment["FROM"] = From;
+            StartClient();
+            JsonElement updated = await ConfirmSubscription(await NextConnection());
+
+            Assert.Equal(new[] { "vulnerability-updated" }, EventTypes(updated));
+            Assert.Equal(From, ReplayedFrom(updated));
+        }
+
+        // The server does not send a type again by itself once access to it is restored
+        [Fact]
+        public async Task KeepsSubscribingWhileConnectedEvenWhenThatFails()
+        {
+            SetTime("resubscribeInterval", 1);
+
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+            await connection.Send(new { jsonrpc = "2.0", id, error = new { code = -32603, message = "Internal error" } });
+            await client.WaitForOutput("Subscription request " + id + " failed - trying again later");
+
+            JsonElement subscription = await ConfirmSubscription(connection);
+            Assert.Equal("subscribe", subscription.GetProperty("method").GetString());
+            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
         }
 
         // Events sent while the client is stopped would otherwise be lost
@@ -529,10 +608,23 @@ namespace com.attackforge.tests
 
         private Task<JsonElement> Receive(MockConnection connection) => client.WaitFor("a message", connection.Receive);
 
-        // Waits for the client to connect and subscribe, and confirms the subscription
+        // Waits for the client to connect and subscribe, and confirms the subscriptions. Returns the first.
         private async Task<(MockConnection, JsonElement)> AcceptSubscription()
         {
             MockConnection connection = await NextConnection();
+            JsonElement first = await ConfirmSubscription(connection);
+            int confirmed = EventTypes(first).Count();
+
+            while (confirmed < environment["EVENTS"].Split(',').Length)
+            {
+                confirmed += EventTypes(await ConfirmSubscription(connection)).Count();
+            }
+
+            return (connection, first);
+        }
+
+        private async Task<JsonElement> ConfirmSubscription(MockConnection connection)
+        {
             JsonElement subscription = await Receive(connection);
 
             await connection.Send(new
@@ -542,7 +634,12 @@ namespace com.attackforge.tests
                 result = subscription.GetProperty("params").GetProperty("events")
             });
 
-            return (connection, subscription);
+            return subscription;
+        }
+
+        private static IEnumerable<string> EventTypes(JsonElement subscription)
+        {
+            return subscription.GetProperty("params").GetProperty("events").EnumerateArray().Select(name => name.GetString());
         }
 
         private static Task SendEvent(MockConnection connection, object data, string timestamp = EventTimestamp)

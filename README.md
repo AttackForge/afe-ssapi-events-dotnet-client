@@ -82,6 +82,10 @@ If your client is successfully subscribed to the events, you should see similar 
 
 	Subscribed to the following events: [ 'vulnerability-created', 'vulnerability-updated' ]
 
+After a restart there can be several of these lines, because event types are replayed from different
+times. The client also subscribes again every hour, so that events resume after your access to them
+was removed and then restored.
+
 Your client is now working and you will see new events output to the terminal as they are 
 pushed from AttackForge.
 
@@ -92,3 +96,10 @@ Your code will replace the following section within this file:
     # ENTER YOUR INTEGRATION CODE HERE
     # method contains the event type e.g. vulnerability-created
     # params contains the event body e.g. JSON object with timestamp & vulnerability details
+
+Your code handles one event at a time, in the order they arrive. If it throws an exception, the client
+prints it and goes on with the next event.
+
+The same event can arrive more than once, for example when the client stops while handling it, or when
+your access to some of its fields changes before it is replayed. Make sure that your code can handle an
+event twice.
