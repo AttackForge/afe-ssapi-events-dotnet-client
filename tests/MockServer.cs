@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -21,6 +22,8 @@ namespace com.attackforge.tests
         private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
         private readonly X509Certificate2 certificate;
         private readonly Channel<MockConnection> connections = Channel.CreateUnbounded<MockConnection>();
+        private readonly ConcurrentQueue<string> refusals = new ConcurrentQueue<string>();
+        private readonly Channel<string> refused = Channel.CreateUnbounded<string>();
         private readonly List<IDisposable> opened = new List<IDisposable>();
 
         public MockServer(X509Certificate2 certificate)
@@ -33,6 +36,11 @@ namespace com.attackforge.tests
         public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
 
         public Task<MockConnection> NextConnection(CancellationToken cancel) => connections.Reader.ReadAsync(cancel).AsTask();
+
+        // Answers the next attempt to connect with this HTTP status. Those after it are accepted, unless refused too.
+        public void RefuseNext(string status) => refusals.Enqueue(status);
+
+        public Task<string> NextRefusal(CancellationToken cancel) => refused.Reader.ReadAsync(cancel).AsTask();
 
         public void Dispose()
         {
@@ -60,6 +68,16 @@ namespace com.attackforge.tests
 
                     SslStream stream = new SslStream(tcp.GetStream());
                     await stream.AuthenticateAsServerAsync(certificate);
+
+                    if (refusals.TryDequeue(out string status))
+                    {
+                        await MockConnection.ReadRequest(stream);
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+                        await stream.ShutdownAsync();
+                        refused.Writer.TryWrite(status);
+                        continue;
+                    }
+
                     connections.Writer.TryWrite(await MockConnection.Open(tcp, stream));
                 }
             }
@@ -88,8 +106,8 @@ namespace com.attackforge.tests
             Headers = headers;
         }
 
-        // Answers the HTTP request that opens a WebSocket
-        public static async Task<MockConnection> Open(TcpClient tcp, Stream stream)
+        // Returns the lines of an HTTP request
+        public static async Task<string[]> ReadRequest(Stream stream)
         {
             StringBuilder request = new StringBuilder();
             byte[] next = new byte[1];
@@ -104,7 +122,13 @@ namespace com.attackforge.tests
                 request.Append((char)next[0]);
             }
 
-            string[] lines = request.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            return request.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        // Answers the HTTP request that opens a WebSocket
+        public static async Task<MockConnection> Open(TcpClient tcp, Stream stream)
+        {
+            string[] lines = await ReadRequest(stream);
             Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string line in lines[1..])
@@ -153,6 +177,11 @@ namespace com.attackforge.tests
         public Task SendText(string text)
         {
             return webSocket.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+
+        public Task Close(int code, string reason)
+        {
+            return webSocket.CloseOutputAsync((WebSocketCloseStatus)code, reason, CancellationToken.None);
         }
 
         // Without a closing handshake, as when the network fails

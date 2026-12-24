@@ -56,6 +56,9 @@ namespace com.attackforge.tests
         private readonly Dictionary<string, string> environment;
         private ClientProcess client;
 
+        // Set by a test that already waits for the next connection
+        private Task<MockConnection> accepted;
+
         public ClientTests(CertificateFixture fixture)
         {
             // The client stores .replay_timestamp in its working directory
@@ -122,26 +125,150 @@ namespace com.attackforge.tests
         }
 
         [Fact]
-        public async Task ExitsWhenTheSubscriptionIsRefused()
+        public async Task ExitsWhenTheSubscriptionIsRefusedBecauseTheRequestIsWrong()
         {
             StartClient();
             MockConnection connection = await NextConnection();
             string id = (await Receive(connection)).GetProperty("id").GetString();
 
-            await connection.Send(new { jsonrpc = "2.0", id, error = new { code = -32000, message = "refused" } });
+            await Refuse(connection, id, -32602);
 
             Assert.Equal(1, await client.WaitForExit());
             Assert.Contains("Subscription request " + id + " failed", client.Output);
         }
 
+        // The connection stays open, so nothing else would show that there is no subscription
         [Fact]
-        public async Task ExitsWhenTheSubscriptionIsNotAnswered()
+        public async Task SubscribesAgainOnTheSameConnectionWhenRefusedWaitingLongerEachTime()
         {
+            StartClient();
+            MockConnection connection = await NextConnection();
+            JsonElement first = await Receive(connection);
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            await Refuse(connection, first.GetProperty("id").GetString(), -32001);
+            JsonElement second = await Receive(connection);
+            AssertWaited(1, elapsed);
+
+            elapsed.Restart();
+            await Refuse(connection, second.GetProperty("id").GetString(), -32603);
+            JsonElement third = await ConfirmSubscription(connection);
+            AssertWaited(2, elapsed);
+
+            foreach (JsonElement again in new[] { second, third })
+            {
+                Assert.Equal(first.GetProperty("params").GetRawText(), again.GetProperty("params").GetRawText());
+            }
+
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+        }
+
+        [Fact]
+        public async Task HandlesEventsOnlyOnceEverySubscriptionIsAnswered()
+        {
+            Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            StartClient();
+            MockConnection connection = await NextConnection();
+
+            await ConfirmSubscription(connection);
+            JsonElement second = await Receive(connection);
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await Task.Delay(1000, TestContext.Current.CancellationToken);
+            Assert.Equal(0, TimesHandled("example"));
+
+            // A refusal is an answer too, so the events of the type that was accepted do not wait for the other
+            await Refuse(connection, second.GetProperty("id").GetString(), -32000);
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+
+            // Nor when it is refused again
+            await Refuse(connection, (await Receive(connection)).GetProperty("id").GetString(), -32000);
+            await SendEvent(connection, new { vulnerability_id = "another" });
+            await client.WaitForOutput("\"vulnerability_id\": \"another\"");
+        }
+
+        [Fact]
+        public async Task ReconnectsWhenTheSubscriptionIsNotAnsweredWaitingLongerEachTime()
+        {
+            SetField("subscribeTimeout", 1);
             StartClient();
             string id = (await Receive(await NextConnection())).GetProperty("id").GetString();
 
-            Assert.Equal(1, await client.WaitForExit());
+            // The timeout, and then 1 second after the first failure and 2 after the second
+            Stopwatch elapsed = Stopwatch.StartNew();
+            await Receive(await NextConnection());
+            AssertWaited(2, elapsed);
             Assert.Contains("Subscription request " + id + " timed out", client.Output);
+
+            elapsed.Restart();
+            await AcceptSubscription();
+            AssertWaited(3, elapsed);
+        }
+
+        [Fact]
+        public async Task ExitsWhenTheConnectionIsForbidden()
+        {
+            server.RefuseNext("403 Forbidden");
+            StartClient();
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("The server refused the connection with status 403", client.Output);
+        }
+
+        [Fact]
+        public async Task ExitsAfterTheReceivedEventsWhenTheServerClosesTheConnectionForGood()
+        {
+            string release = HoldEvents();
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await SendEvent(connection, new { vulnerability_id = "next" });
+            await connection.Close(1008, "The API key is not valid");
+            await client.WaitForOutput("Waiting for Notification() to finish");
+            File.WriteAllText(release, "");
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Equal(1, TimesHandled(StartupHook.SlowEvent));
+            Assert.Equal(1, TimesHandled("next"));
+            Assert.Contains("The server closed the connection: The API key is not valid", client.Output);
+        }
+
+        [Fact]
+        public async Task WaitsLongerWhenTheApiKeyIsNotAccepted()
+        {
+            SetField("unauthorizedDelay", 4);
+            server.RefuseNext("401 Unauthorized");
+            StartClient();
+            await client.WaitFor("a refusal", server.NextRefusal);
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            await AcceptSubscription();
+            AssertWaited(4, elapsed);
+            Assert.Contains("Check X_SSAPI_KEY", client.Output);
+        }
+
+        [Fact]
+        public async Task WaitsLongerAfterEachFailureToConnectUntilAConnectionWorks()
+        {
+            server.RefuseNext("503 Service Unavailable");
+            server.RefuseNext("503 Service Unavailable");
+            StartClient();
+            await client.WaitFor("a refusal", server.NextRefusal);
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            await client.WaitFor("a second refusal", server.NextRefusal);
+            AssertWaited(1, elapsed);
+
+            elapsed.Restart();
+            (MockConnection connection, _) = await AcceptSubscription();
+            AssertWaited(2, elapsed);
+            await client.WaitForOutput("Subscribed to the following events:");
+
+            elapsed.Restart();
+            connection.Drop();
+            await AcceptSubscription();
+            AssertWaited(1, elapsed);
         }
 
         [Fact]
@@ -229,38 +356,233 @@ namespace com.attackforge.tests
 
         // The client drops the connection when it reads no heartbeat for 31 seconds
         [Fact]
-        public async Task AnswersHeartbeatsWhileAnEventIsHandledAndGoesOnWhenItFails()
+        public async Task AnswersHeartbeatsWhileAnEventIsHandled()
         {
-            string release = Path.Combine(directory, "release");
-            UseStartupHook(StartupHook.ReleaseVariable, release);
-
+            string release = HoldEvents();
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
-            await client.WaitForOutput("Subscribed to the following events:");
 
             await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
-            await SendEvent(connection, new { vulnerability_id = "next" });
             await client.WaitForOutput("params\n");
-
-            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
-            Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
-            Assert.DoesNotContain("Failed to handle event", client.Output);
+            await WaitForHeartbeatAnswer(connection);
+            Assert.Equal(0, TimesHandled(StartupHook.SlowEvent));
 
             File.WriteAllText(release, "");
-            await client.WaitForOutput("Failed to handle event - continuing with the next");
-            await client.WaitForOutput("\"vulnerability_id\": \"next\"");
+            await WaitUntilHandled(connection);
+            Assert.Equal(1, TimesHandled(StartupHook.SlowEvent));
+        }
+
+        // They decide where the replay starts
+        [Fact]
+        public async Task HandlesTheEventsThatWaitBeforeItReconnectsAndOnlyOnce()
+        {
+            string release = HoldEvents();
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await SendWaitingEvents(connection);
+            await WaitForHeartbeatAnswer(connection);
+
+            connection.Drop();
+            await AssertNoConnectionUntilReleased(release);
+
+            (connection, JsonElement subscription) = await AcceptSubscription();
+            Assert.Equal("2026-01-02T04:50:00.000Z", ReplayedFrom(subscription));
+
+            await SendWaitingEvents(connection);
+            await WaitUntilHandled(connection);
+
+            foreach (string id in new[] { StartupHook.SlowEvent, "waiting-1", "waiting-2" })
+            {
+                Assert.Equal(1, TimesHandled(id));
+            }
         }
 
         [Fact]
+        public async Task ReconnectsAtAnIntervalOnlyOnceNoEventIsWaiting()
+        {
+            string release = HoldEvents();
+            SetField("reconnectInterval", 2);
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+            await SendWaitingEvents(connection);
+            await client.WaitForOutput("Waiting for Notification() to finish");
+            await AssertNoConnectionUntilReleased(release);
+
+            await AcceptSubscription();
+            Assert.Equal(1, TimesHandled("waiting-2"));
+        }
+
+        // An earlier version stored only one timestamp, for every event type
+        [Fact]
         public async Task ReplaysFromTheStoredTimestamp()
         {
-            File.WriteAllText(Path.Combine(directory, ".replay_timestamp"), EventTimestamp);
+            Store(EventTimestamp);
 
             StartClient();
             (_, JsonElement subscription) = await AcceptSubscription();
 
             Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
             Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
+        }
+
+        // A handled event shows that the position is right, and that the clock of the client is behind
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public async Task LimitsAStoredPositionToThePresentTimeUnlessAnEventWasHandled(bool handled, bool shared)
+        {
+            environment["EVENTS"] = "vulnerability-created";
+            string position = Timestamp(DateTimeOffset.UtcNow.AddHours(1));
+            List<string> lines = new List<string> { shared ? position : position + " vulnerability-created" };
+
+            if (handled)
+            {
+                lines.Add(Timestamp(DateTimeOffset.UtcNow.AddMinutes(70)) + " hash vulnerability-created");
+            }
+
+            Store(lines.ToArray());
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            if (handled)
+            {
+                Assert.Equal(position, ReplayedFrom(subscription));
+            }
+            else
+            {
+                Assert.InRange(DateTimeOffset.Parse(ReplayedFrom(subscription)), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
+            }
+        }
+
+        [Fact]
+        public async Task ExitsWhenFromCannotBeRead()
+        {
+            environment["FROM"] = "yesterday";
+            StartClient();
+
+            Assert.Equal(1, await client.WaitForExit());
+            Assert.Contains("Environment variable FROM is not a valid ISO 8601 timestamp: yesterday", client.Output);
+        }
+
+        [Fact]
+        public async Task KeepsThePositionWhenAnEarlierEventIsHandled()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await SendEvent(connection, new { vulnerability_id = "earlier" }, "2026-01-02T02:34:05.678Z");
+            await WaitUntilHandled(connection);
+
+            connection.Drop();
+            Assert.Equal(ReplayTimestamp, ReplayedFrom((await AcceptSubscription()).Item2));
+        }
+
+        // The clock of the client can be ahead, and others before the first event can still arrive
+        [Theory]
+        [InlineData(null, EventTimestamp, ReplayTimestamp)]
+        [InlineData("2026-01-02T03:00:00.000Z", EventTimestamp, "2026-01-02T03:00:00.000Z")]
+        [InlineData(EventTimestamp, "2026-01-02T03:04:05.578Z", "2026-01-02T03:04:05.577Z")]
+        public async Task MovesTheStartToBeforeTheFirstEvent(string from, string timestamp, string expected)
+        {
+            environment["EVENTS"] = "vulnerability-created";
+            environment.Remove("FROM");
+
+            if (from != null)
+            {
+                environment["FROM"] = from;
+            }
+
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" }, timestamp);
+            await WaitUntilHandled(connection);
+
+            connection.Drop();
+            Assert.Equal(expected, ReplayedFrom((await AcceptSubscription()).Item2));
+        }
+
+        // One event with a wrong time would otherwise lose the later ones
+        [Fact]
+        public async Task DoesNotMoveThePositionPastThePresentTime()
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "ahead" }, Timestamp(DateTimeOffset.UtcNow.AddDays(1)));
+            await SendEvent(connection, new { vulnerability_id = "example" }, Timestamp(DateTimeOffset.UtcNow));
+            await WaitUntilHandled(connection);
+
+            connection.Drop();
+            DateTimeOffset from = DateTimeOffset.Parse(ReplayedFrom((await AcceptSubscription()).Item2));
+            Assert.InRange(from, DateTimeOffset.UtcNow.AddMinutes(-11), DateTimeOffset.UtcNow.AddMinutes(-10));
+        }
+
+        // Such as the zero time of a server that did not set it
+        [Theory]
+        [InlineData("0001-01-01T00:00:00Z")]
+        [InlineData("not a time")]
+        public async Task HandlesAnEventWithoutAValidTimestamp(string timestamp)
+        {
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" }, timestamp);
+            await SendEvent(connection, new { vulnerability_id = "example" }, timestamp);
+            await WaitUntilHandled(connection);
+            Assert.Equal(2, TimesHandled("example"));
+
+            connection.Drop();
+            Assert.Equal(From, ReplayedFrom((await AcceptSubscription()).Item2));
+        }
+
+        [Fact]
+        public async Task RemembersEveryEventThatAReplayIncludes()
+        {
+            SetField("maxHandledEvents", 2);
+            StartClient();
+
+            // All later than the position, and more than the client remembers of those before it
+            for (int i = 0; i < 2; i++)
+            {
+                (MockConnection connection, _) = await AcceptSubscription();
+
+                for (int second = 0; second < 6; second++)
+                {
+                    await SendEvent(connection, new { vulnerability_id = "event-" + second }, "2026-01-02T03:04:0" + second + ".000Z");
+                }
+
+                await WaitUntilHandled(connection);
+                connection.Drop();
+            }
+
+            Assert.All(Enumerable.Range(0, 6), second => Assert.Equal(1, TimesHandled("event-" + second)));
+        }
+
+        // A file size limit of 0 fails writes in the same way as a full disk
+        [Fact]
+        public async Task KeepsTheStoredPositionsWhileTheDiskIsFull()
+        {
+            // .NET itself would otherwise write executable code to a file in memory
+            UseStartupHook("DOTNET_EnableWriteXorExecute", "0");
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await WaitUntilHandled(connection);
+            string stored = File.ReadAllText(StoredPath);
+            Assert.Contains(ReplayTimestamp + " vulnerability-created", stored);
+
+            LimitFileSize("0");
+            await SendEvent(connection, new { vulnerability_id = "full" }, "2026-01-02T04:00:00.000Z");
+            await client.WaitForOutput("Failed to store replay timestamp");
+            Assert.Equal(stored, File.ReadAllText(StoredPath));
+
+            LimitFileSize("unlimited");
+            await SendEvent(connection, new { vulnerability_id = "space" }, "2026-01-02T05:00:00.000Z");
+            await WaitUntilHandled(connection);
+            Assert.Contains("2026-01-02T04:50:00.000Z vulnerability-created", File.ReadAllText(StoredPath));
         }
 
         [Fact]
@@ -279,25 +601,142 @@ namespace com.attackforge.tests
         }
 
         [Fact]
-        public async Task ReplaysAnEventThatNotificationFailedToHandle()
+        public async Task ReconnectsAndReplaysAnEventThatNotificationFailedToHandle()
         {
+            string release = HoldEvents();
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
 
-            await SendUnprintableEvent(connection);
+            // More than ten minutes apart, so that handling the second would move the position past the first
+            await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent });
+            await SendEvent(connection, new { vulnerability_id = "next" }, "2026-01-02T05:00:00.000Z");
             await client.WaitForOutput("Failed to handle event");
 
-            connection.Drop();
-            (_, JsonElement subscription) = await AcceptSubscription();
-
+            (connection, JsonElement subscription) = await AcceptSubscription();
             Assert.Equal(From, ReplayedFrom(subscription));
+            Assert.Equal(0, TimesHandled("next"));
+
+            File.WriteAllText(release, "");
+            await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent });
+            await SendEvent(connection, new { vulnerability_id = "next" }, "2026-01-02T05:00:00.000Z");
+            await client.WaitForOutput("\"vulnerability_id\": \"next\"");
+            Assert.Equal(1, TimesHandled(StartupHook.FailingEvent));
+        }
+
+        [Fact]
+        public async Task WaitsLongerAfterEachFailureOfTheSameEvent()
+        {
+            HoldEvents();
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            async Task Fail(string name, int seconds)
+            {
+                Stopwatch elapsed = Stopwatch.StartNew();
+                await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent + name });
+                (connection, _) = await AcceptSubscription();
+                AssertWaited(seconds, elapsed);
+            }
+
+            await Fail("-1", 1);
+            await Fail("-2", 1);
+
+            // One that succeeds before it does not shorten the wait
+            await SendEvent(connection, new { vulnerability_id = "earlier" }, "2026-01-02T03:04:05.000Z");
+            await Fail("-1", 2);
+            await Fail("-2", 2);
+        }
+
+        // The update can depend on the creation of its record, which is then replayed first
+        [Fact]
+        public async Task AsksLastForTheTypeOfAnEventThatFailedTwiceUntilItSucceeds()
+        {
+            string release = HoldEvents();
+            environment["EVENTS"] = "vulnerability-updated,vulnerability-created";
+            Store("2026-01-01T00:00:00.000Z vulnerability-updated", "2026-01-01T01:00:00.000Z vulnerability-created");
+            StartClient();
+
+            Task Update(MockConnection connection) =>
+                SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent }, type: "vulnerability-updated");
+
+            string[] normal = { "vulnerability-updated", "vulnerability-created" };
+
+            // One failure can be temporary, so the order stays the same after the first
+            for (int i = 0; i < 2; i++)
+            {
+                (MockConnection failing, List<JsonElement> requests) = await AcceptSubscriptions();
+                Assert.Equal(normal, requests.SelectMany(EventTypes));
+                await Update(failing);
+            }
+
+            (MockConnection connection, List<JsonElement> subscriptions) = await AcceptSubscriptions();
+            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, subscriptions.SelectMany(EventTypes));
+
+            await SendEvent(connection, new { vulnerability_id = "created" });
+            await client.WaitForOutput("\"vulnerability_id\": \"created\"");
+            File.WriteAllText(release, "");
+            await Update(connection);
+            await WaitUntilHandled(connection);
+            connection.Drop();
+
+            (_, subscriptions) = await AcceptSubscriptions();
+            Assert.Equal(normal, subscriptions.SelectMany(EventTypes));
+        }
+
+        // The server sends the replay of the first request by itself, and merges those of the others
+        [Fact]
+        public async Task AsksFirstForEachOfTheOtherTypesInTurnWhileAnEventKeepsFailing()
+        {
+            HoldEvents();
+            environment["EVENTS"] = "project-updated,vulnerability-created,vulnerability-updated";
+            Store("2026-01-01T00:00:00.000Z project-updated", "2026-01-01T01:00:00.000Z vulnerability-created",
+                "2026-01-01T01:00:00.000Z vulnerability-updated");
+            StartClient();
+
+            const string together = "project-updated vulnerability-created,vulnerability-updated";
+
+            foreach (string expected in new[]
+            {
+                together,
+                together,
+                "project-updated vulnerability-created vulnerability-updated",
+                "vulnerability-created project-updated vulnerability-updated"
+            })
+            {
+                (MockConnection connection, List<JsonElement> requests) = await AcceptSubscriptions();
+                Assert.Equal(expected, string.Join(" ", requests.Select(request => string.Join(",", EventTypes(request)))));
+                await SendEvent(connection, new { vulnerability_id = StartupHook.FailingEvent }, type: "vulnerability-updated");
+            }
+        }
+
+        // A replayed event has other fields when the access of the user to them has changed
+        [Fact]
+        public async Task ReturnsToTheNormalOrderWhenAFailedEventSucceedsWithOtherFields()
+        {
+            Store("2026-01-01T00:00:00.000Z vulnerability-created", "2026-01-01T01:00:00.000Z vulnerability-updated");
+            StartClient();
+
+            for (int i = 0; i < 2; i++)
+            {
+                await SendUnprintableEvent((await AcceptSubscription()).Item1);
+            }
+
+            (MockConnection connection, JsonElement first) = await AcceptSubscription();
+            Assert.Equal(new[] { "vulnerability-updated" }, EventTypes(first));
+
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await client.WaitForOutput("\"vulnerability_id\": \"example\"");
+            connection.Drop();
+
+            (_, first) = await AcceptSubscription();
+            Assert.Equal(new[] { "vulnerability-created" }, EventTypes(first));
         }
 
         [Fact]
         public async Task ReplaysFromTheLastEventWhenItsTimestampCannotBeStored()
         {
             // A directory of that name can be neither read nor written as a file
-            Directory.CreateDirectory(Path.Combine(directory, ".replay_timestamp"));
+            Directory.CreateDirectory(StoredPath);
 
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
@@ -404,32 +843,32 @@ namespace com.attackforge.tests
 
         // The server does not send a type again by itself once access to it is restored
         [Fact]
-        public async Task KeepsSubscribingWhileConnectedEvenWhenThatFails()
+        public async Task ReconnectsAtAnIntervalAndSkipsTheHandledEvents()
         {
-            SetTime("resubscribeInterval", 1);
-
+            SetField("reconnectInterval", 2);
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
+            await SendEvent(connection, new { vulnerability_id = "example" });
 
-            string id = (await Receive(connection)).GetProperty("id").GetString();
-            await connection.Send(new { jsonrpc = "2.0", id, error = new { code = -32603, message = "Internal error" } });
-            await client.WaitForOutput("Subscription request " + id + " failed - trying again later");
+            (connection, JsonElement subscription) = await AcceptSubscription();
+            Assert.Equal(ReplayTimestamp, ReplayedFrom(subscription));
 
-            JsonElement subscription = await ConfirmSubscription(connection);
-            Assert.Equal("subscribe", subscription.GetProperty("method").GetString());
-            Assert.Equal(new[] { "vulnerability-created", "vulnerability-updated" }, EventTypes(subscription));
+            await SendEvent(connection, new { vulnerability_id = "example" });
+            await WaitUntilHandled(connection);
+            Assert.Equal(1, TimesHandled("example"));
         }
 
         // Events sent while the client is stopped would otherwise be lost
         [Fact]
-        public async Task ReplaysFromTheFirstStartWhenTheFirstEventWasNotHandled()
+        public async Task ReplaysFromTheFirstStartWhenItStopsDuringTheFirstEvent()
         {
             environment.Remove("FROM");
+            HoldEvents();
 
             StartClient();
             (MockConnection connection, JsonElement first) = await AcceptSubscription();
-            await SendUnprintableEvent(connection, DateTimeOffset.UtcNow.AddMinutes(1).ToString("O", CultureInfo.InvariantCulture));
-            await client.WaitForOutput("Failed to handle event");
+            await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent }, Timestamp(DateTimeOffset.UtcNow));
+            await client.WaitForOutput("params\n");
             client.Dispose();
 
             StartClient();
@@ -449,14 +888,12 @@ namespace com.attackforge.tests
                 environment.Remove("FROM");
             }
 
-            string stored = Path.Combine(directory, ".replay_timestamp");
-
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
             await SendEvent(connection, new { vulnerability_id = "example" });
 
             await WaitUntilHandled(connection);
-            File.Delete(stored);
+            File.Delete(StoredPath);
 
             await SendUnprintableEvent(connection);
             await client.WaitForOutput("Failed to handle event");
@@ -465,8 +902,7 @@ namespace com.attackforge.tests
             StartClient();
             (_, JsonElement subscription) = await AcceptSubscription();
 
-            // Without FROM, the client started after the event, so the replay starts just before it
-            Assert.Equal(fromIsSet ? ReplayTimestamp : "2026-01-02T03:04:05.677Z", ReplayedFrom(subscription));
+            Assert.Equal(ReplayTimestamp, ReplayedFrom(subscription));
         }
 
         // The Thai calendar is 543 years ahead
@@ -480,7 +916,7 @@ namespace com.attackforge.tests
             (_, JsonElement subscription) = await AcceptSubscription();
 
             DateTimeOffset from = DateTimeOffset.Parse(ReplayedFrom(subscription), CultureInfo.InvariantCulture);
-            Assert.InRange(from, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
+            Assert.InRange(from, DateTimeOffset.UtcNow.AddMinutes(-11), DateTimeOffset.UtcNow.AddMinutes(-10));
         }
 
         [Fact]
@@ -506,7 +942,7 @@ namespace com.attackforge.tests
             using TcpListener silent = new TcpListener(IPAddress.Loopback, 0);
             silent.Start();
             environment["PORT"] = ((IPEndPoint)silent.LocalEndpoint).Port.ToString();
-            SetTime("connectTimeout", 1);
+            SetField("connectTimeout", 1);
 
             StartClient();
             using TcpClient first = await client.WaitFor("a connection", cancel => silent.AcceptTcpClientAsync(cancel).AsTask());
@@ -517,15 +953,14 @@ namespace com.attackforge.tests
         [Fact]
         public async Task KeepsRunningAfterManyReconnects()
         {
+            SetField("retryDelay", 0);
             client = new ClientProcess(directory, environment, stackKilobytes: 256);
 
             for (int i = 0; i < 1000; i++)
             {
                 (MockConnection connection, _) = await AcceptSubscription();
 
-                // The client reconnects at once if the subscription was confirmed, which the answer shows
-                await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
-                await Receive(connection);
+                await WaitForHeartbeatAnswer(connection);
                 connection.Drop();
             }
         }
@@ -533,6 +968,7 @@ namespace com.attackforge.tests
         [Fact]
         public async Task KeepsRunningWhenTheConnectionDropsWhileSubscribing()
         {
+            SetField("subscribeTimeout", 2);
             StartClient();
             MockConnection dropped = await NextConnection();
             await Receive(dropped);
@@ -540,8 +976,8 @@ namespace com.attackforge.tests
 
             (MockConnection connection, _) = await AcceptSubscription();
 
-            // Longer than the 5 seconds that the client waits for the reply
-            await Task.Delay(6000, TestContext.Current.CancellationToken);
+            // Longer than the client waits for the reply
+            await Task.Delay(3000, TestContext.Current.CancellationToken);
 
             await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
@@ -561,39 +997,79 @@ namespace com.attackforge.tests
             Assert.InRange(elapsed.ElapsedMilliseconds, 900, 5000);
         }
 
-        // Takes over 31 seconds, the time that the client waits for a heartbeat
         [Fact]
         public async Task ReconnectsWhenTheServerGoesSilent()
         {
+            SetField("heartbeatTimeout", 2);
             StartClient();
             await AcceptSubscription();
 
             // The server neither closes the connection nor answers when the client closes it
-            await client.WaitFor("a second connection", server.NextConnection, TimeSpan.FromSeconds(45));
+            await NextConnection();
 
             Assert.Contains("No heartbeat received", client.Output);
         }
 
-        // Takes over 31 seconds, as above
         [Fact]
         public async Task IgnoresTheHeartbeatTimeoutDuringAnOutage()
         {
+            SetField("heartbeatTimeout", 2);
             StartClient();
             await AcceptSubscription();
             await client.WaitForOutput("Subscribed to the following events:");
 
             // Drops the connection and refuses new ones
             server.Dispose();
-            await Task.Delay(TimeSpan.FromSeconds(33), TestContext.Current.CancellationToken);
+            await Task.Delay(4000, TestContext.Current.CancellationToken);
 
             Assert.Contains("failed", client.Output);
             Assert.DoesNotContain("No heartbeat received", client.Output);
         }
 
-        // Shortens a time that the client waits, kept in a static field of that name
-        private void SetTime(string field, int seconds)
+        private string StoredPath => Path.Combine(directory, ".replay_timestamp");
+
+        private void Store(params string[] lines) => File.WriteAllText(StoredPath, string.Join("\n", lines));
+
+        // Sets a static field of the client: a time that it waits, in seconds, or a number
+        private void SetField(string field, int value) => UseStartupHook(StartupHook.FieldPrefix + field, value.ToString());
+
+        // Until the file that it returns exists, a SlowEvent takes time and a FailingEvent fails
+        private string HoldEvents()
         {
-            UseStartupHook(StartupHook.TimePrefix + field, seconds.ToString());
+            string release = Path.Combine(directory, "release");
+            UseStartupHook(StartupHook.ReleaseVariable, release);
+            return release;
+        }
+
+        private void LimitFileSize(string limit)
+        {
+            using Process prlimit = Process.Start("prlimit", new[] { "--pid", client.Id.ToString(), "--fsize=" + limit + ":unlimited" });
+            prlimit.WaitForExit();
+            Assert.Equal(0, prlimit.ExitCode);
+        }
+
+        private static string Timestamp(DateTimeOffset time)
+        {
+            return time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
+        }
+
+        // Allows for the time that it takes to connect
+        private static void AssertWaited(int seconds, Stopwatch elapsed)
+        {
+            Assert.InRange(elapsed.Elapsed.TotalSeconds, seconds - 0.1, seconds + 0.9);
+        }
+
+        // Relies on Notification() printing the event
+        private int TimesHandled(string id) => client.Output.Split("\"vulnerability_id\": \"" + id + "\"").Length - 1;
+
+        private async Task AssertNoConnectionUntilReleased(string release)
+        {
+            Task<MockConnection> next = server.NextConnection(TestContext.Current.CancellationToken);
+            await Task.Delay(2500, TestContext.Current.CancellationToken);
+            Assert.False(next.IsCompleted);
+
+            File.WriteAllText(release, "");
+            accepted = next;
         }
 
         private void UseStartupHook(string name, string value)
@@ -604,23 +1080,39 @@ namespace com.attackforge.tests
 
         private void StartClient() => client = new ClientProcess(directory, environment);
 
-        private Task<MockConnection> NextConnection() => client.WaitFor("a connection", server.NextConnection);
+        private Task<MockConnection> NextConnection()
+        {
+            Task<MockConnection> next = accepted;
+            accepted = null;
+            return client.WaitFor("a connection", cancel => next ?? server.NextConnection(cancel));
+        }
 
         private Task<JsonElement> Receive(MockConnection connection) => client.WaitFor("a message", connection.Receive);
 
-        // Waits for the client to connect and subscribe, and confirms the subscriptions. Returns the first.
+        // As AcceptSubscriptions(), with only the first
         private async Task<(MockConnection, JsonElement)> AcceptSubscription()
         {
-            MockConnection connection = await NextConnection();
-            JsonElement first = await ConfirmSubscription(connection);
-            int confirmed = EventTypes(first).Count();
+            (MockConnection connection, List<JsonElement> subscriptions) = await AcceptSubscriptions();
+            return (connection, subscriptions[0]);
+        }
 
-            while (confirmed < environment["EVENTS"].Split(',').Length)
+        // Waits for the client to connect and subscribe, and confirms the subscriptions
+        private async Task<(MockConnection, List<JsonElement>)> AcceptSubscriptions()
+        {
+            MockConnection connection = await NextConnection();
+            List<JsonElement> subscriptions = new List<JsonElement>();
+
+            while (subscriptions.Sum(subscription => EventTypes(subscription).Count()) < environment["EVENTS"].Split(',').Length)
             {
-                confirmed += EventTypes(await ConfirmSubscription(connection)).Count();
+                subscriptions.Add(await ConfirmSubscription(connection));
             }
 
-            return (connection, first);
+            return (connection, subscriptions);
+        }
+
+        private static Task Refuse(MockConnection connection, string id, int code)
+        {
+            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message = "refused" } });
         }
 
         private async Task<JsonElement> ConfirmSubscription(MockConnection connection)
@@ -642,22 +1134,37 @@ namespace com.attackforge.tests
             return subscription.GetProperty("params").GetProperty("events").EnumerateArray().Select(name => name.GetString());
         }
 
-        private static Task SendEvent(MockConnection connection, object data, string timestamp = EventTimestamp)
+        private static Task SendEvent(MockConnection connection, object data, string timestamp = EventTimestamp, string type = "vulnerability-created")
         {
             return connection.Send(new
             {
                 jsonrpc = "2.0",
-                method = "vulnerability-created",
+                method = type,
                 @params = new { timestamp, data }
             });
+        }
+
+        // Far enough apart that the client no longer remembers the first once it has handled the second
+        private static async Task SendWaitingEvents(MockConnection connection)
+        {
+            await SendEvent(connection, new { vulnerability_id = "waiting-1" }, "2026-01-02T04:00:00.000Z");
+            await SendEvent(connection, new { vulnerability_id = "waiting-2" }, "2026-01-02T05:00:00.000Z");
+        }
+
+        // The answer shows that the client has received the events before it
+        private async Task WaitForHeartbeatAnswer(MockConnection connection)
+        {
+            await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+            Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
         }
 
         // The client handles events in order, so the output of one more shows that those before it have been handled.
         // Without a timestamp, it does not move the replay position.
         private async Task WaitUntilHandled(MockConnection connection)
         {
-            await SendEvent(connection, new { vulnerability_id = "last" }, null);
-            await client.WaitForOutput("\"vulnerability_id\": \"last\"");
+            string id = "last-" + Guid.NewGuid();
+            await SendEvent(connection, new { vulnerability_id = id }, null);
+            await client.WaitForOutput("\"vulnerability_id\": \"" + id + "\"");
         }
 
         // Makes Notification() throw, as it prints the event: half of a surrogate pair cannot be printed

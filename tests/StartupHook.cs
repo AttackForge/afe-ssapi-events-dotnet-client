@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -9,20 +10,26 @@ using System.Threading;
 // .NET requires this name, and no namespace.
 internal class StartupHook
 {
-    // Followed by the name of a static TimeSpan field of the client, with its new value in seconds
-    public const string TimePrefix = "TEST_SECONDS_";
+    // Followed by the name of a static field of the client, with its new value: a TimeSpan in seconds, or an int
+    public const string FieldPrefix = "TEST_FIELD_";
 
-    // The path of a file. Printing an event that contains SlowEvent waits until it exists, and then fails.
-    public const string ReleaseVariable = "TEST_RELEASE_SLOW_EVENT";
+    // The path of a file. Until it exists, printing an event that contains SlowEvent waits, and FailingEvent fails.
+    public const string ReleaseVariable = "TEST_RELEASE_EVENTS";
     public const string SlowEvent = "slow-event";
+    public const string FailingEvent = "failing-event";
+
+    private static PosixSignalRegistration fileSizeSignal;
 
     public static void Initialize()
     {
+        // SIGXFSZ, which would otherwise stop the client when a test limits the size of files. The write then fails instead.
+        fileSizeSignal = PosixSignalRegistration.Create((PosixSignal)25, context => context.Cancel = true);
+
         string release = Environment.GetEnvironmentVariable(ReleaseVariable);
 
         if (release != null)
         {
-            Console.SetOut(new SlowWriter(Console.Out, release));
+            Console.SetOut(new EventWriter(Console.Out, release));
         }
 
         Type program = Assembly.Load("afe-websocket-dotnet-client").GetType("com.attackforge.Program", true);
@@ -31,22 +38,23 @@ internal class StartupHook
         {
             string name = (string)variable.Key;
 
-            if (name.StartsWith(TimePrefix))
+            if (name.StartsWith(FieldPrefix))
             {
-                FieldInfo field = program.GetField(name.Substring(TimePrefix.Length), BindingFlags.Static | BindingFlags.NonPublic)
+                FieldInfo field = program.GetField(name.Substring(FieldPrefix.Length), BindingFlags.Static | BindingFlags.NonPublic)
                     ?? throw new MissingFieldException(name);
 
-                field.SetValue(null, TimeSpan.FromSeconds(int.Parse((string)variable.Value)));
+                int value = int.Parse((string)variable.Value);
+                field.SetValue(null, field.FieldType == typeof(TimeSpan) ? TimeSpan.FromSeconds(value) : value);
             }
         }
     }
 
-    private class SlowWriter : TextWriter
+    private class EventWriter : TextWriter
     {
         private readonly TextWriter output;
         private readonly string release;
 
-        public SlowWriter(TextWriter output, string release)
+        public EventWriter(TextWriter output, string release)
         {
             this.output = output;
             this.release = release;
@@ -62,10 +70,14 @@ internal class StartupHook
             {
                 while (!File.Exists(release))
                 {
-                    Thread.Sleep(10);
+                    // Console holds this lock while it writes. Lets the other threads of the client print in the meantime.
+                    Monitor.Wait(Console.Out, 10);
                 }
+            }
 
-                throw new IOException("Failed after a while");
+            if (value != null && value.Contains(FailingEvent) && !File.Exists(release))
+            {
+                throw new IOException("Failed as the test asked");
             }
 
             output.WriteLine(value);
