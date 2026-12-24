@@ -57,9 +57,14 @@ namespace com.attackforge
                 TerminateWebSocket(watchedSocket);
             };
 
-            Connect();
+            // A loop, because connecting again from within Connect() would add to the stack each time
+            while (true)
+            {
+                Connect();
+            }
         }
 
+        // Returns once the connection has dropped, or could not be made
         private static void Connect()
         {
             Console.Write("Connecting...");
@@ -120,7 +125,6 @@ namespace com.attackforge
                 Console.WriteLine(e);
 
                 Thread.Sleep(1000);
-                Connect();
             }
         }
 
@@ -336,8 +340,6 @@ namespace com.attackforge
             {
                 Thread.Sleep(1000);
             }
-
-            Connect();
         }
 
         private static void StoreReplayTimestamp(String timestamp)

@@ -354,6 +354,23 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
+        // Uses a small stack, so that it runs out soon if each reconnect adds to it
+        [Fact]
+        public async Task KeepsRunningAfterManyReconnects()
+        {
+            client = new ClientProcess(directory, environment, stackKilobytes: 256);
+
+            for (int i = 0; i < 1000; i++)
+            {
+                (MockConnection connection, _) = await AcceptSubscription();
+
+                // The client reconnects at once if the subscription was confirmed, which the answer shows
+                await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
+                await Receive(connection);
+                connection.Drop();
+            }
+        }
+
         [Fact]
         public async Task KeepsRunningWhenTheConnectionDropsWhileSubscribing()
         {

@@ -16,14 +16,24 @@ namespace com.attackforge.tests
         private readonly Process process;
         private readonly StringBuilder output = new StringBuilder();
 
-        public ClientProcess(string directory, Dictionary<string, string> environment)
+        public ClientProcess(string directory, Dictionary<string, string> environment, int? stackKilobytes = null)
         {
-            ProcessStartInfo start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            string dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
+
+            // Only a shell can limit the stack of the main thread
+            ProcessStartInfo start = new ProcessStartInfo(stackKilobytes == null ? dotnet : "/bin/sh")
             {
                 WorkingDirectory = directory,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+
+            if (stackKilobytes != null)
+            {
+                start.ArgumentList.Add("-c");
+                start.ArgumentList.Add("ulimit -s " + stackKilobytes + " && exec \"$0\" \"$@\"");
+                start.ArgumentList.Add(dotnet);
+            }
 
             start.ArgumentList.Add("exec");
             start.ArgumentList.Add(typeof(JsonRpcResponse).Assembly.Location);
