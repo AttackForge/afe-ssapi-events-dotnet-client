@@ -25,7 +25,8 @@ The tests send made-up events to the real `Notification()`, so in a copy with in
 run that code too. The client gets only the environment variables the tests set, not those of the
 shell. The event tests rely on `Notification()` printing the event.
 
-The 31 second heartbeat timeout is not tested.
+The test of the 31 second heartbeat timeout waits for it, so the whole suite takes about 45 seconds.
+Leave that test out with `-method- "*GoesSilent*"`.
 
 ## Configuration
 
@@ -50,7 +51,7 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
 - **Events:** messages with a `method` and no `id` are events, and go to
   `Notification(method, parameters)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client starts to close the connection.
+  seconds without one, the client drops the connection, without a closing handshake, and reconnects.
 - **Reconnect:** a dropped connection is replaced at once. A failed attempt is repeated after 1
   second.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
