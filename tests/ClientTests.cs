@@ -247,6 +247,44 @@ namespace com.attackforge.tests
             await client.WaitForOutput("\"vulnerability_id\": \"another\"");
         }
 
+        // The answer waits behind the events that the server sent before it
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WaitsLongerForAnAnswerBehindEventsThatAreSlowToArriveOrToHandle(bool handledSlowly)
+        {
+            string release = HoldEvents();
+            SetField("subscribeTimeout", 2);
+            SetField("maxWaitingEvents", 1);
+            StartClient();
+            MockConnection connection = await NextConnection();
+            await Refuse(connection, (await Receive(connection)).GetProperty("id").GetString(), -32001);
+            JsonElement again = await Receive(connection);
+
+            if (handledSlowly)
+            {
+                await SendEvent(connection, new { vulnerability_id = StartupHook.SlowEvent });
+                await client.WaitForOutput("params\n");
+                await SendWaitingEvents(connection);
+            }
+            else
+            {
+                await connection.SendSlowly(Event(new { vulnerability_id = "large", text = new string('x', 20_000) }), 10, TimeSpan.FromMilliseconds(500));
+            }
+
+            await connection.Send(new { jsonrpc = "2.0", id = again.GetProperty("id").GetString(), result = EventTypes(again) });
+
+            if (handledSlowly)
+            {
+                await Task.Delay(5000, TestContext.Current.CancellationToken);
+                File.WriteAllText(release, "");
+            }
+
+            await client.WaitForOutput("Subscribed to the following events:");
+            await WaitUntilHandled(connection);
+            Assert.DoesNotContain("timed out", client.Output);
+        }
+
         [Fact]
         public async Task ReconnectsWhenTheSubscriptionIsNotAnsweredWaitingLongerEachTime()
         {
