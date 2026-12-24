@@ -52,8 +52,8 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
   `Notification(method, parameters)`.
 - **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
   seconds without one, the client drops the connection, without a closing handshake, and reconnects.
-- **Reconnect:** a dropped connection is replaced at once. A failed attempt is repeated after 1
-  second.
+- **Reconnect:** a dropped connection is replaced at once, or after 1 second if its subscription was
+  not confirmed. A failed attempt is repeated after 1 second.
 - **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
   directory, and is sent as `from` on the next subscribe. Only the first 24 characters are kept, the
   length of `2024-01-01T00:00:00.000Z`. It is stored after `Notification()` returns, so an event

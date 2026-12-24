@@ -14,6 +14,7 @@ namespace com.attackforge
         static ClientWebSocket webSocket = null;
         static Dictionary<string, TaskCompletionSource<JsonRpcResponse>> pendingRequests;
         static System.Timers.Timer heartbeatTimer;
+        static volatile bool subscribed;
 
 
         static void Notification(String method, SsApiEventParams parameters)
@@ -294,6 +295,12 @@ namespace com.attackforge
 
             connectionDropped.Cancel();
 
+            // A server that drops every connection before it answers would otherwise be retried without pause
+            if (!subscribed)
+            {
+                Thread.Sleep(1000);
+            }
+
             Connect();
         }
 
@@ -325,6 +332,7 @@ namespace com.attackforge
         {
             // The client may have reconnected, and replaced webSocket, by the time the request fails
             ClientWebSocket subscribedSocket = webSocket;
+            subscribed = false;
 
             string[] events = Environment.GetEnvironmentVariable("EVENTS").Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
@@ -356,6 +364,7 @@ namespace com.attackforge
                     JsonRpcResponse response = subscriptionCompletionSource.Task.Result;
 
                     if (response.Result != null) {
+                        subscribed = true;
                         Console.WriteLine("Subscribed to the following events: {0}", response.Result.ToString());
                         pendingRequests.Remove(requestId.ToString());
 		            }

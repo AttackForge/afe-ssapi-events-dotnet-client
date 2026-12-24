@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -232,6 +233,20 @@ namespace com.attackforge.tests
 
             await connection.Send(new { jsonrpc = "2.0", method = "heartbeat", id = "heartbeat-1" });
             Assert.Equal("heartbeat-1", (await Receive(connection)).GetProperty("id").GetString());
+        }
+
+        [Fact]
+        public async Task WaitsBeforeReconnectingWhenTheSubscriptionWasNotAnswered()
+        {
+            StartClient();
+            MockConnection dropped = await NextConnection();
+            await Receive(dropped);
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            dropped.Drop();
+            await NextConnection();
+
+            Assert.InRange(elapsed.ElapsedMilliseconds, 900, 5000);
         }
 
         // Takes over 31 seconds, the time that the client waits for a heartbeat
