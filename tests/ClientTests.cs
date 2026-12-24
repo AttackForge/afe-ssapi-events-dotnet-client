@@ -200,16 +200,13 @@ namespace com.attackforge.tests
             Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
         }
 
-        // Relies on Notification() printing the event: half of a surrogate pair cannot be printed
         [Fact]
         public async Task ReplaysAnEventThatNotificationFailedToHandle()
         {
             StartClient();
             (MockConnection connection, _) = await AcceptSubscription();
 
-            await connection.SendText(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
-                "{\"timestamp\":\"" + EventTimestamp + "\",\"data\":{\"vulnerability_title\":\"\\ud800\"}}}");
+            await SendUnprintableEvent(connection);
             await client.WaitForOutput("JSON parse error - ignoring message");
 
             connection.Drop();
@@ -218,15 +215,16 @@ namespace com.attackforge.tests
             Assert.Equal(From, ReplayedFrom(subscription));
         }
 
-        // Events sent before the first one is handled would otherwise be lost
+        // Events sent while the client is stopped would otherwise be lost
         [Fact]
-        public async Task ReplaysFromTheFirstStartWhenNoEventWasHandled()
+        public async Task ReplaysFromTheFirstStartWhenTheFirstEventWasNotHandled()
         {
             environment.Remove("FROM");
 
             StartClient();
-            (_, JsonElement first) = await AcceptSubscription();
-            await client.WaitForOutput("Subscribed to the following events:");
+            (MockConnection connection, JsonElement first) = await AcceptSubscription();
+            await SendUnprintableEvent(connection);
+            await client.WaitForOutput("JSON parse error - ignoring message");
             client.Dispose();
 
             StartClient();
@@ -234,6 +232,23 @@ namespace com.attackforge.tests
 
             Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", ReplayedFrom(first));
             Assert.Equal(ReplayedFrom(first), ReplayedFrom(second));
+        }
+
+        [Fact]
+        public async Task UsesFromAfterAStartThatReceivedNoEvent()
+        {
+            environment.Remove("FROM");
+
+            StartClient();
+            await AcceptSubscription();
+            await client.WaitForOutput("Subscribed to the following events:");
+            client.Dispose();
+
+            environment["FROM"] = From;
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(From, ReplayedFrom(subscription));
         }
 
         [Fact]
@@ -326,6 +341,14 @@ namespace com.attackforge.tests
                 method = "vulnerability-created",
                 @params = new { timestamp = EventTimestamp, data }
             });
+        }
+
+        // Makes Notification() throw, as it prints the event: half of a surrogate pair cannot be printed
+        private static Task SendUnprintableEvent(MockConnection connection)
+        {
+            return connection.SendText(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"vulnerability-created\",\"params\":" +
+                "{\"timestamp\":\"" + EventTimestamp + "\",\"data\":{\"vulnerability_title\":\"\\ud800\"}}}");
         }
 
         private static string ReplayedFrom(JsonElement subscription)
