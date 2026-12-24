@@ -149,6 +149,23 @@ namespace com.attackforge.tests
             Assert.Contains("Subscription request " + id + " failed", client.Output);
         }
 
+        [Fact]
+        public async Task ExitsWhenTheConnectionDropsRightAfterTheRequestIsRefusedAsWrong()
+        {
+            string release = HoldEvents();
+            StartClient();
+            MockConnection connection = await NextConnection();
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+
+            // The client prints the message, which takes until it is released, so the connection drops before it can exit
+            await Refuse(connection, id, -32602, StartupHook.SlowEvent);
+            await client.WaitForOutput("Subscription request " + id + " failed");
+            connection.Drop();
+            await AssertNoConnectionUntilReleased(release);
+
+            Assert.Equal(1, await client.WaitForExit());
+        }
+
         // An exit in the meantime would cut Notification() short
         [Theory]
         [InlineData(false)]
@@ -1345,9 +1362,9 @@ namespace com.attackforge.tests
             return (connection, subscriptions);
         }
 
-        private static Task Refuse(MockConnection connection, string id, int code)
+        private static Task Refuse(MockConnection connection, string id, int code, string message = "refused")
         {
-            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message = "refused" } });
+            return connection.Send(new { jsonrpc = "2.0", id, error = new { code, message } });
         }
 
         private async Task<JsonElement> ConfirmSubscription(MockConnection connection)
