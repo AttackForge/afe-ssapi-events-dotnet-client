@@ -362,7 +362,8 @@ namespace com.attackforge
             // Only where the first replay starts can move back, to before the first event.
             DateTimeOffset earliest = replay.HandledEvents.Count > 0 ? position : replay.From;
 
-            // Not past the present time, or one event with a wrong time would lose the later ones
+            // Safe during a replay, because the server holds back new events until it has sent all of the replay.
+            // Not past the present time, or one event with a wrong time would lose the later ones.
             DateTimeOffset from = Latest(earliest, Earliest(time, DateTimeOffset.UtcNow) - replayOverlap);
 
             // Skipping an event of a replay usually changes nothing

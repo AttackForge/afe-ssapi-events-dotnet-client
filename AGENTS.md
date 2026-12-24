@@ -90,7 +90,8 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   `params.timestamp`, or before the present time if that is earlier, unless that would move it back. An
   event that is not later than the position moves it to 1 ms before that event until it is handled. When it
   is the first of its type, the position moves to ten minutes before it, but not to before `FROM` unless the
-  event itself is earlier, and goes on from there.
+  event itself is earlier, and goes on from there. New events cannot move the position past the rest of a
+  replay, because the server holds them back until it has sent all of the replay.
 - **Handled events:** those are then sent again, so the client skips the ones it remembers: the last 1000 of
   the type, and any later than the position. It recognises them by a hash of the method and the whole of
   `params`, so an event is handled again if the user's access to its fields has changed. That is deliberate:
