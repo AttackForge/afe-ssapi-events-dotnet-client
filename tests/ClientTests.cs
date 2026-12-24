@@ -494,6 +494,17 @@ namespace com.attackforge.tests
         }
 
         [Fact]
+        public async Task ReadsFromWithoutATimeZoneAsUtc()
+        {
+            environment["FROM"] = From.TrimEnd('Z');
+            environment["TZ"] = "Asia/Tokyo";
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            Assert.Equal(From, ReplayedFrom(subscription));
+        }
+
+        [Fact]
         public async Task ExitsWhenFromCannotBeRead()
         {
             environment["FROM"] = "yesterday";
