@@ -493,7 +493,7 @@ namespace com.attackforge
                 bool methodExists = message.TryGetProperty("method", out JsonElement method) && method.ValueKind == JsonValueKind.String;
                 bool parametersExists = message.TryGetProperty("params", out JsonElement parameters) && parameters.ValueKind == JsonValueKind.Object;
                 bool resultExists = message.TryGetProperty("result", out JsonElement result);
-                bool errorExists = message.TryGetProperty("error", out JsonElement error);
+                bool errorExists = message.TryGetProperty("error", out JsonElement error) && error.ValueKind != JsonValueKind.Null;
                 bool idExists = message.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String;
 
                 if (methodExists && parametersExists && !idExists)

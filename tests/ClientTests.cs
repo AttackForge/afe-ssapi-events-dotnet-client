@@ -125,6 +125,18 @@ namespace com.attackforge.tests
         }
 
         [Fact]
+        public async Task AcceptsASubscriptionWhoseErrorIsNull()
+        {
+            StartClient();
+            MockConnection connection = await NextConnection();
+            string id = (await Receive(connection)).GetProperty("id").GetString();
+
+            await connection.Send(new { jsonrpc = "2.0", id, result = new[] { "vulnerability-created" }, error = (object)null });
+
+            await client.WaitForOutput("Subscribed to the following events: [\"vulnerability-created\"]");
+        }
+
+        [Fact]
         public async Task ExitsWhenTheSubscriptionIsRefusedBecauseTheRequestIsWrong()
         {
             StartClient();
