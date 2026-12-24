@@ -26,8 +26,11 @@ namespace com.attackforge
         // Makes the client exit once the connection has dropped, but only when it has handled the events it received
         public bool RequestIsWrong { get; set; }
 
-        // Drops the connection when no heartbeat arrives in time
+        // Drops the connection when nothing arrives in time
         public Timer HeartbeatTimer { get; }
+
+        // Sends a heartbeat reply when the last one was a while ago
+        public Timer EarlyReplyTimer { get; set; }
 
         // The earliest time to connect again, on the clock of Environment.TickCount64
         public long RetryAt { get; set; }

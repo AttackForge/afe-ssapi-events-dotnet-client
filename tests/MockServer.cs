@@ -179,6 +179,25 @@ namespace com.attackforge.tests
             return webSocket.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, CancellationToken.None);
         }
 
+        // Sends a message in parts, one each interval
+        public async Task SendSlowly(object message, int parts, TimeSpan interval)
+        {
+            byte[] content = JsonSerializer.SerializeToUtf8Bytes(message);
+            int size = (content.Length + parts - 1) / parts;
+
+            for (int sent = 0; sent < content.Length; sent += size)
+            {
+                int length = Math.Min(size, content.Length - sent);
+                bool last = sent + length == content.Length;
+                await webSocket.SendAsync(new ArraySegment<byte>(content, sent, length), WebSocketMessageType.Text, last, CancellationToken.None);
+
+                if (!last)
+                {
+                    await Task.Delay(interval);
+                }
+            }
+        }
+
         public Task Close(int code, string reason)
         {
             return webSocket.CloseOutputAsync((WebSocketCloseStatus)code, reason, CancellationToken.None);
