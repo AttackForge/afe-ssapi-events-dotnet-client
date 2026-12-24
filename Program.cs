@@ -120,7 +120,8 @@ namespace com.attackforge
 
         private static string LoadReplayTimestamp()
         { 
-            string timestamp = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz");
+            // 24 characters, the length that is stored
+            string timestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'");
 
             try
             {
@@ -146,6 +147,11 @@ namespace com.attackforge
                 {
                     timestamp = Environment.GetEnvironmentVariable("FROM");
                     Console.WriteLine("Loaded replay timestamp from environment: {0}", timestamp);
+                }
+                else
+                {
+                    // So that a restart before the first event is handled does not skip events
+                    StoreReplayTimestamp(timestamp);
                 }
             }
 

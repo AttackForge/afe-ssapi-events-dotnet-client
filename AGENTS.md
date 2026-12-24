@@ -58,7 +58,8 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
   directory, and is sent as `from` on the next subscribe. Only the first 24 characters are kept, the
   length of `2024-01-01T00:00:00.000Z`. It is stored after `Notification()` returns, so an event
   can be delivered twice if the client stops in between. An event whose handler throws is replayed
-  only if the client reconnects before a later event is stored.
+  only if the client reconnects before a later event is stored. With neither a stored timestamp nor
+  `FROM`, the current time is stored and sent.
 
 ## Conventions
 
