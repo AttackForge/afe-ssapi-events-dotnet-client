@@ -41,11 +41,12 @@ All configuration is through environment variables:
 | `EVENTS` | yes | Comma-separated event types to subscribe to |
 | `X_SSAPI_KEY` | yes | API key, sent as the `X-SSAPI-KEY` header |
 | `PORT` | no | Defaults to 443 |
-| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` cannot be opened. |
+| `FROM` | no | ISO 8601 timestamp to replay events from. Used only when `.replay_timestamp` holds no valid timestamp. |
 
 ## How it works
 
-The logic is in `Program.cs`; the other files at the root are the message types. The client has no
+The logic is in `Program.cs`; the other files at the root are the message types and `Replay.cs`, the
+replay position. The client has no
 package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
 
 - **Subscribe:** once connected, the client sends a `subscribe` request with `events` and `from`. It
@@ -58,13 +59,20 @@ package dependencies. It speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events
 - **Reconnect:** a dropped connection is replaced at once, or after 1 second if its subscription was
   not confirmed. A failed attempt is repeated after 1 second. An attempt that takes over 30 seconds,
   TLS and WebSocket handshakes included, has failed.
-- **Replay:** each event's `params.timestamp` is written to `.replay_timestamp` in the working
-  directory, and is sent as `from` on the next subscribe. Only the first 24 characters are kept, the
-  length of `2024-01-01T00:00:00.000Z`. It is stored after `Notification()` returns, so an event
-  can be delivered twice if the client stops in between. An event whose handler throws is replayed
-  only if the client reconnects before a later event is stored. With neither a stored timestamp nor
-  `FROM`, the client sends the time it started, and stores it when the first event arrives. The file is
-  read only until the client has handled an event: after that it uses the timestamp it has in memory.
+- **Replay:** the server replays only events later than `from`, and can publish an event after another
+  with a later timestamp. So once `Notification()` returns, the replay position becomes ten minutes
+  before the event's `params.timestamp`, unless that would move it back, and is sent as `from` on the
+  next subscribe. An event that is not later than the position first moves it to 1 ms before that event.
+  Events already handled are then sent again: the client skips those it remembers, which are the ones
+  later than the position. It recognises them by a hash of the method and the whole of `params`, so an
+  event is handled again if the user's access to its fields has changed. That is deliberate: matching on
+  the timestamp and record ID could drop one of two changes made in the same millisecond. An event whose
+  handler throws is not remembered, and is handled again if a later replay includes it.
+- **Stored position:** `.replay_timestamp` in the working directory holds the position on its first line,
+  then the time and hash of each remembered event. It is read only when the client starts. A file with
+  only a timestamp, as earlier versions wrote, is valid. The file is overwritten in place, never emptied
+  first, so a failed write keeps the position it holds. With no valid stored position, the replay starts
+  from `FROM` or else the time the client started, which is stored when the first event arrives.
 
 ## Conventions
 

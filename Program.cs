@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -24,12 +26,16 @@ namespace com.attackforge
         // Covers the TLS and WebSocket handshakes too, which a server or proxy may never complete
         static TimeSpan connectTimeout = TimeSpan.FromSeconds(30);
 
-        // Of the last event handled since the client started. Used when it reconnects, as the file may not be writable.
-        // Not checked: the server always sends a full ISO 8601 timestamp, and accepts it back as from.
-        static string handledTimestamp = null;
+        // Read from .replay_timestamp only once, as the file may not be writable
+        static Replay replay = null;
 
-        // 24 characters, the length that is stored
-        static readonly string startTimestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
+        // Whether .replay_timestamp holds what replay does
+        static bool replayStored = false;
+
+        // How long before the latest event a replay starts, because one with an earlier timestamp can be published after it
+        static readonly TimeSpan replayOverlap = TimeSpan.FromMinutes(10);
+
+        static readonly string startTimestamp = FormatTimestamp(DateTimeOffset.UtcNow);
 
 
         static void Notification(String method, SsApiEventParams parameters)
@@ -138,45 +144,115 @@ namespace com.attackforge
             heartbeatTimer.Start();
         }
 
-        private static string LoadReplayTimestamp()
-        { 
-            if (handledTimestamp != null)
+        private static string FormatTimestamp(DateTimeOffset time)
+        {
+            return time.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
+        }
+
+        private static DateTimeOffset? ParseTimestamp(string timestamp)
+        {
+            return DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset time) ? time : null;
+        }
+
+        private static void HandleEvent(string method, JsonElement parameters)
+        {
+            SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
+            DateTimeOffset? time = ParseTimestamp(payload.Timestamp);
+
+            // A replayed event has the same hash, unless the user's access to its fields has changed. It is then handled again.
+            // Comparing only the timestamp and the record could drop one of two changes made in the same millisecond.
+            string hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(method + "\n" + parameters.GetRawText())));
+
+            // Without a valid timestamp, an equal event can be a new one
+            if (time != null && replay.HandledEvents.ContainsKey(hash))
             {
-                return handledTimestamp;
+                return;
             }
 
-            string timestamp = startTimestamp;
+            // A replay has to include this event until it is handled
+            if (time <= ParseTimestamp(replay.From))
+            {
+                replay.From = FormatTimestamp(time.Value.AddMilliseconds(-1));
+                replayStored = false;
+            }
+
+            // With nothing stored, a client that stops while handling this event would not start again from here.
+            // Not stored before the first event, because FROM is ignored from then on.
+            if (!replayStored || !File.Exists(".replay_timestamp"))
+            {
+                StoreReplay();
+            }
+
+            Notification(method, payload);
+
+            // Only once the event is handled, so that it is replayed if the client stops before then
+            if (time != null)
+            {
+                RememberEvent(hash, time.Value);
+                StoreReplay();
+            }
+        }
+
+        private static void RememberEvent(string hash, DateTimeOffset time)
+        {
+            DateTimeOffset? from = ParseTimestamp(replay.From);
+
+            if (from == null || time - replayOverlap > from)
+            {
+                from = time - replayOverlap;
+                replay.From = FormatTimestamp(from.Value);
+            }
+
+            replay.HandledEvents[hash] = time;
+
+            foreach (string old in replay.HandledEvents.Where(handled => handled.Value <= from).Select(handled => handled.Key).ToList())
+            {
+                replay.HandledEvents.Remove(old);
+            }
+        }
+
+        // The first line has the time that the replay starts from. The others have the time and hash of a handled event.
+        // An earlier version of the client stored only the time.
+        private static void LoadReplay()
+        {
+            replay = new Replay();
 
             try
             {
-                using (FileStream fs = File.OpenRead(".replay_timestamp"))
+                string[] lines = File.ReadAllText(".replay_timestamp").Trim().Split('\n');
+
+                if (ParseTimestamp(lines[0]) != null)
                 {
-                    byte[] buffer = new byte[24];
+                    replay.From = lines[0].Trim();
+                    replayStored = true;
 
-                    if (fs.Read(buffer, 0, 24) == 24) 
-		            {
-                        timestamp = new UTF8Encoding().GetString(buffer);
-
-                        Console.WriteLine("Loaded replay timestamp from storage: {0}", timestamp);
-		            }
-                    else
+                    foreach (string[] fields in lines.Skip(1).Select(line => line.Trim().Split('\t')))
                     {
-                        Console.WriteLine("Invalid timestamp stored in \".replay_timestamp\"");
-		            }
+                        if (fields.Length == 2 && ParseTimestamp(fields[0]) is DateTimeOffset time)
+                        {
+                            replay.HandledEvents[fields[1]] = time;
+                        }
+                    }
+
+                    Console.WriteLine("Loaded replay timestamp from storage: {0}", replay.From);
+                    return;
                 }
+
+                Console.WriteLine("Invalid timestamp stored in \".replay_timestamp\"");
             }
             catch
             {
-                if (Environment.GetEnvironmentVariable("FROM") != null)
-                {
-                    timestamp = Environment.GetEnvironmentVariable("FROM");
-                    Console.WriteLine("Loaded replay timestamp from environment: {0}", timestamp);
-                }
+                // Nothing is stored before the first event
             }
 
+            replay.From = startTimestamp;
 
-            return timestamp;
-	    }
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FROM")))
+            {
+                replay.From = Environment.GetEnvironmentVariable("FROM");
+                Console.WriteLine("Loaded replay timestamp from environment: {0}", replay.From);
+            }
+        }
 
         private static async void ProcessCompleteMessage(string text)
         {
@@ -208,29 +284,7 @@ namespace com.attackforge
 
                         if (methodExists && parametersExists && !idExists)
                         {
-                            SsApiEventParams payload = JsonSerializer.Deserialize<SsApiEventParams>(parameters.GetRawText());
-
-                            // With no timestamp stored, a client that stops while handling this event would not start again from here
-                            if (!File.Exists(".replay_timestamp"))
-                            {
-                                if (handledTimestamp != null)
-                                {
-                                    StoreReplayTimestamp(handledTimestamp);
-                                }
-                                else if (Environment.GetEnvironmentVariable("FROM") == null)
-                                {
-                                    StoreReplayTimestamp(startTimestamp);
-                                }
-                            }
-
-                            Notification(method.GetString(), payload);
-
-                            // Only once the event is handled, so that it is replayed if the client stops before then
-                            if (payload.Timestamp != null)
-                            {
-                                handledTimestamp = payload.Timestamp;
-                                StoreReplayTimestamp(payload.Timestamp);
-                            }
+                            HandleEvent(method.GetString(), parameters);
                         }
                         else if (methodExists && idExists)
                         {
@@ -345,35 +399,47 @@ namespace com.attackforge
             }
         }
 
-        private static void StoreReplayTimestamp(String timestamp)
-        { 
-            try {
-                using (FileStream fs = File.Create(".replay_timestamp"))
-                {
-                    byte[] buffer = new byte[24];
+        private static void StoreReplay()
+        {
+            IEnumerable<string> lines = replay.HandledEvents
+                .Select(handled => FormatTimestamp(handled.Value) + "\t" + handled.Key)
+                .Prepend(replay.From);
 
-                    if (new UTF8Encoding().GetBytes(timestamp, 0, 24, buffer, 0) == 24)
-                    {
-                        fs.Write(buffer, 0, 24);
-		            }
-                    else
-                    {
-                        Console.WriteLine("Supplied replay timestamp not of expected length");
-		            }
-		        }
-	        }
+            byte[] content = new UTF8Encoding().GetBytes(string.Join("\n", lines));
+            replayStored = false;
+
+            try
+            {
+                // Not emptied first, so that a failed write leaves the stored timestamp as it was
+                using (FileStream fs = new FileStream(".replay_timestamp", FileMode.OpenOrCreate, FileAccess.Write))
+                {
+                    // Spaces cover the rest of longer content, and are ignored when it is loaded
+                    byte[] buffer = new byte[Math.Max(content.Length, fs.Length)];
+                    Array.Fill(buffer, (byte)' ');
+                    content.CopyTo(buffer, 0);
+
+                    fs.Write(buffer, 0, buffer.Length);
+                }
+
+                replayStored = true;
+            }
             catch (Exception e)
             {
                 Console.WriteLine("Failed to store replay timestamp");
                 Console.WriteLine(e.Message);
-	        }
-	    }
+            }
+        }
 
         private static async void Subscribe(CancellationToken connectionDropped)
         {
             // The client may have reconnected, and replaced webSocket, by the time the request fails
             ClientWebSocket subscribedSocket = webSocket;
             subscribed = false;
+
+            if (replay == null)
+            {
+                LoadReplay();
+            }
 
             string[] events = Environment.GetEnvironmentVariable("EVENTS").Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
@@ -383,7 +449,7 @@ namespace com.attackforge
             {
                 JsonRPC = "2.0",
                 Method = "subscribe",
-                Params = new SubscriptionParams { Events = events, From = LoadReplayTimestamp() },
+                Params = new SubscriptionParams { Events = events, From = replay.From },
                 ID = requestId.ToString()
             };
 
