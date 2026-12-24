@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Net.WebSockets;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -25,7 +26,7 @@ namespace com.attackforge
         static string handledTimestamp = null;
 
         // 24 characters, the length that is stored
-        static readonly string startTimestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'");
+        static readonly string startTimestamp = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'.'fff'Z'", CultureInfo.InvariantCulture);
 
 
         static void Notification(String method, SsApiEventParams parameters)
@@ -234,7 +235,7 @@ namespace com.attackforge
                                 {
                                     JsonRPC = "2.0",
                                     ID = id.GetString(),
-                                    Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz")
+                                    Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz", CultureInfo.InvariantCulture)
                                 };
 
                                 byte[] buffer = new UTF8Encoding().GetBytes(JsonSerializer.Serialize(heartbeatResponse));

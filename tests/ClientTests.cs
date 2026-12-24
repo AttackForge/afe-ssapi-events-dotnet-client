@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -281,6 +282,20 @@ namespace com.attackforge.tests
             (_, JsonElement subscription) = await AcceptSubscription();
 
             Assert.Equal(EventTimestamp, ReplayedFrom(subscription));
+        }
+
+        // The Thai calendar is 543 years ahead
+        [Fact]
+        public async Task SendsTheStartTimeInIsoFormatWhateverTheCulture()
+        {
+            environment.Remove("FROM");
+            environment["LC_ALL"] = "th_TH.UTF-8";
+
+            StartClient();
+            (_, JsonElement subscription) = await AcceptSubscription();
+
+            DateTimeOffset from = DateTimeOffset.Parse(ReplayedFrom(subscription), CultureInfo.InvariantCulture);
+            Assert.InRange(from, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
         }
 
         [Fact]
