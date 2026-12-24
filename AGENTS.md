@@ -74,8 +74,13 @@ speaks JSON-RPC 2.0 over a WebSocket to `/api/ss/events`:
   surrogate pair, left where text was cut off in the middle of an emoji, is replaced with `U+FFFD` for the same
   reason: any code that reads or prints that text would throw. The server does not replay an event without a
   valid timestamp, so one that waits behind a failed event is still handled, and one that fails is skipped.
-- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31
-  seconds without one, the client drops the connection, without a closing handshake, and reconnects.
+- **Heartbeat:** the server sends `heartbeat` requests, which the client must answer. After 31 seconds in
+  which nothing arrives, the client drops the connection, without a closing handshake, and reconnects. Any
+  data counts, also a part of a message, because a heartbeat waits behind the events that the server sent
+  before it, and a large one can take longer than that. The server closes a connection that has not replied by
+  the time its next heartbeat is due. The client cannot see that a heartbeat is waiting, so 10 seconds after
+  each reply it sends another one that no heartbeat asked for, with a null `id`. The server takes a reply with
+  any `id`.
 - **Reconnect:** a dropped connection is replaced after 1 second. The wait doubles, up to 1 minute, with each
   connection in a row that fails or ends before every request is answered. An attempt that takes over 30
   seconds, TLS and WebSocket handshakes included, has failed. After a `401` the wait is 5 minutes, because

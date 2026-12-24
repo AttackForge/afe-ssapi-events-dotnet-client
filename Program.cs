@@ -22,8 +22,13 @@ namespace com.attackforge
         // The server answers without waiting for a replay to end, so a long one does not use up this time
         static TimeSpan subscribeTimeout = TimeSpan.FromSeconds(30);
 
-        // The server sends a heartbeat every 30 seconds
+        // How long the client goes without any data before it connects again. The server sends a heartbeat every 30 seconds.
         static TimeSpan heartbeatTimeout = TimeSpan.FromSeconds(31);
+
+        // How long after the last heartbeat reply the client sends another one, without a heartbeat to answer. The server closes
+        // a connection that has not replied by the time its next heartbeat is due, but its heartbeats wait behind the events that
+        // it sent before them. The client cannot see that they do, so it always sends these.
+        static TimeSpan earlyReplyInterval = TimeSpan.FromSeconds(10);
 
         // Doubles with each failure in a row, up to the maximum
         static TimeSpan retryDelay = TimeSpan.FromSeconds(1);
@@ -132,6 +137,9 @@ namespace com.attackforge
             Thread eventThread = new Thread(() => HandleEvents(connection)) { IsBackground = true };
             eventThread.Start();
 
+            // The server takes a reply with any ID. This one answers no heartbeat in particular.
+            connection.EarlyReplyTimer = new Timer(_ => ReplyToHeartbeat(connection, null));
+
             try
             {
                 using CancellationTokenSource timeout = new CancellationTokenSource(connectTimeout);
@@ -139,7 +147,8 @@ namespace com.attackforge
 
                 Console.WriteLine("success");
 
-                Heartbeat(connection);
+                RestartHeartbeatTimeout(connection);
+                ScheduleEarlyReply(connection);
                 Subscribe(connection);
                 Receive(connection);
             }
@@ -163,6 +172,7 @@ namespace com.attackforge
             }
 
             connection.HeartbeatTimer.Dispose();
+            connection.EarlyReplyTimer.Dispose();
             connection.Drop();
             connection.Dropped.Cancel();
             connection.Subscribed.TrySetResult(false);
@@ -201,9 +211,14 @@ namespace com.attackforge
             return TimeSpan.FromSeconds(Math.Min(retryDelay.TotalSeconds * Math.Pow(2, failures - 1), maxRetryDelay.TotalSeconds));
         }
 
-        private static void Heartbeat(Connection connection)
+        private static void RestartHeartbeatTimeout(Connection connection)
         {
             connection.HeartbeatTimer.Change(heartbeatTimeout, Timeout.InfiniteTimeSpan);
+        }
+
+        private static void ScheduleEarlyReply(Connection connection)
+        {
+            connection.EarlyReplyTimer.Change(earlyReplyInterval, Timeout.InfiniteTimeSpan);
         }
 
         private static string[] EventTypes()
@@ -533,7 +548,7 @@ namespace com.attackforge
                 {
                     if (method.GetString() == "heartbeat")
                     {
-                        AnswerHeartbeat(connection, id.GetString());
+                        ReplyToHeartbeat(connection, id.GetString());
                     }
                 }
                 else if ((resultExists || errorExists) && idExists)
@@ -573,10 +588,8 @@ namespace com.attackforge
             }
         }
 
-        private static void AnswerHeartbeat(Connection connection, string id)
+        private static void ReplyToHeartbeat(Connection connection, string id)
         {
-            Heartbeat(connection);
-
             try
             {
                 Send(connection, new HeartbeatResponse
@@ -585,6 +598,8 @@ namespace com.attackforge
                     ID = id,
                     Result = DateTimeOffset.Now.ToString("yyyy-MM-dd'T'HH:mm:ss'.'FFFzzz", CultureInfo.InvariantCulture)
                 });
+
+                ScheduleEarlyReply(connection);
             }
             catch
             {
@@ -614,6 +629,10 @@ namespace com.attackforge
                     Console.WriteLine(interval.IsCancellationRequested ? "Connection closed for the hourly reconnect" : "Connection dropped");
                     return;
                 }
+
+                // Any data shows that the server is there, also a part of a message. A heartbeat cannot arrive during a large event,
+                // or before the events that the server sent ahead of it, which can take longer than the timeout on a slow link.
+                RestartHeartbeatTimeout(connection);
 
                 if (result.MessageType == WebSocketMessageType.Close)
                 {

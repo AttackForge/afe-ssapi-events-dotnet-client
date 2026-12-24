@@ -1268,6 +1268,32 @@ namespace com.attackforge.tests
             Assert.Contains("No heartbeat received", client.Output);
         }
 
+        // A heartbeat cannot arrive before the end of the event, so the replies are what tells the server that the client is there
+        [Fact]
+        public async Task StaysConnectedAndSendsRepliesWhileAnEventArrivesSlowly()
+        {
+            SetField("heartbeatTimeout", 2);
+            SetField("earlyReplyInterval", 1);
+            StartClient();
+            (MockConnection connection, _) = await AcceptSubscription();
+
+            Task sent = connection.SendSlowly(Event(new { vulnerability_id = "slow" }), 10, TimeSpan.FromMilliseconds(500));
+
+            for (int reply = 0; reply < 3; reply++)
+            {
+                JsonElement message = await Receive(connection);
+                Assert.Equal(JsonValueKind.Null, message.GetProperty("id").ValueKind);
+                Assert.Equal(JsonValueKind.String, message.GetProperty("result").ValueKind);
+            }
+
+            Assert.False(sent.IsCompleted);
+            await sent;
+            await WaitUntilHandled(connection);
+
+            Assert.Equal(1, TimesHandled("slow"));
+            Assert.DoesNotContain("No heartbeat received", client.Output);
+        }
+
         [Fact]
         public async Task IgnoresTheHeartbeatTimeoutDuringAnOutage()
         {
@@ -1401,12 +1427,17 @@ namespace com.attackforge.tests
 
         private static Task SendEvent(MockConnection connection, object data, string timestamp = EventTimestamp, string type = "vulnerability-created")
         {
-            return connection.Send(new
+            return connection.Send(Event(data, timestamp, type));
+        }
+
+        private static object Event(object data, string timestamp = EventTimestamp, string type = "vulnerability-created")
+        {
+            return new
             {
                 jsonrpc = "2.0",
                 method = type,
                 @params = new { timestamp, data }
-            });
+            };
         }
 
         // Its timestamp is not a string
